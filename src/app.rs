@@ -181,6 +181,16 @@ impl App {
 
     /// Loads the stored filter and finishes an interrupted cleanup before any window opens.
     fn start(self: &Rc<Self>) {
+        // meniscus tells each window the drop's real outline (surface px are
+        // the window's logical px, which the chrome lays out in).
+        let me = Rc::downgrade(self);
+        crate::shape::connect(move |number, outline| {
+            let Some(app) = me.upgrade() else { return };
+            let windows = app.windows.borrow();
+            if let Some(w) = windows.iter().find(|w| w.number == number) {
+                w.chrome.set_outline(outline);
+            }
+        });
         let hold = self.gtk.hold();
         let jobs = Rc::new(Cell::new(2));
         let done = {
