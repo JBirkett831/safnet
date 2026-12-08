@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use adblock::Engine;
+use adblock::content_blocking::{CbRule, CbType};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use anyhow::{Context, anyhow, bail};
@@ -24,15 +25,32 @@ const MIN_LIST_LINES: usize = 1000;
 
 /// Converts ABP filter lists into WebKit content-blocker JSON; rules that don't convert are skipped.
 pub fn to_webkit_json(lists: &[&str]) -> anyhow::Result<String> {
+    to_webkit_json_capped(lists, WEBKIT_MAX_RULES)
+}
+
+/// Like [`to_webkit_json`], keeping at most `cap` rules. Exceptions (`ignore-previous-rules`)
+/// always survive, in order and last; only blocking rules are dropped to fit.
+pub fn to_webkit_json_capped(lists: &[&str], cap: usize) -> anyhow::Result<String> {
     let mut set = FilterSet::new(true);
     for list in lists {
         set.add_filter_list(list.to_string(), ParseOptions::default());
     }
-    let (mut rules, _) = set
+    let (rules, _) = set
         .into_content_blocking()
         .map_err(|()| anyhow!("content-blocking conversion failed"))?;
-    rules.truncate(WEBKIT_MAX_RULES);
-    Ok(serde_json::to_string(&rules)?)
+    let (mut blocking, exceptions): (Vec<CbRule>, Vec<CbRule>) = rules
+        .into_iter()
+        .partition(|r| r.action.typ != CbType::IgnorePreviousRules);
+    let room = cap.saturating_sub(exceptions.len());
+    if blocking.len() > room {
+        eprintln!(
+            "safnet: dropping {} blocking rules to fit WebKit's {cap}-rule limit",
+            blocking.len() - room
+        );
+        blocking.truncate(room);
+    }
+    blocking.extend(exceptions);
+    Ok(serde_json::to_string(&blocking)?)
 }
 
 /// Decides whether a resource load would be blocked.
@@ -222,6 +240,32 @@ mod tests {
         assert!(lists.due(None, n));
         assert!(!lists.due(Some(n), n + 6 * day));
         assert!(lists.due(Some(n), n + 7 * day));
+    }
+
+    #[test]
+    fn cap_keeps_exceptions() {
+        let list = "||a.example^\n||b.example^\n||c.example^\n@@||ok.example^\n";
+        let json = to_webkit_json_capped(&[list], 3).unwrap();
+        let rules: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(rules.len(), 3);
+        let kinds: Vec<_> = rules
+            .iter()
+            .map(|r| r["action"]["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["block", "ignore-previous-rules", "ignore-previous-rules"]
+        );
+        assert!(
+            rules[1]["trigger"]["url-filter"]
+                .as_str()
+                .unwrap()
+                .contains(r"ok\.example")
+        );
+        let last = &rules[2]["trigger"];
+        assert_eq!(last["url-filter"], ".*");
+        assert_eq!(last["resource-type"], serde_json::json!(["document"]));
+        assert_eq!(last["load-type"], serde_json::json!(["first-party"]));
     }
 
     #[test]
