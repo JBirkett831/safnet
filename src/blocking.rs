@@ -1,0 +1,233 @@
+//! Ad and tracker blocking from EasyList and EasyPrivacy.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use adblock::Engine;
+use adblock::lists::{FilterSet, ParseOptions};
+use adblock::request::Request;
+use anyhow::{Context, anyhow, bail};
+
+use crate::site::host_of;
+
+/// The bundled EasyList, used until a valid download replaces it.
+pub const EASYLIST: &str = include_str!("../data/lists/easylist.txt");
+/// The bundled EasyPrivacy, used until a valid download replaces it.
+pub const EASYPRIVACY: &str = include_str!("../data/lists/easyprivacy.txt");
+
+/// WebKit rejects content-blocker lists with more rules than this.
+const WEBKIT_MAX_RULES: usize = 150_000;
+const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
+const MIN_LIST_LINES: usize = 1000;
+
+/// Converts ABP filter lists into WebKit content-blocker JSON; rules that don't convert are skipped.
+pub fn to_webkit_json(lists: &[&str]) -> anyhow::Result<String> {
+    let mut set = FilterSet::new(true);
+    for list in lists {
+        set.add_filter_list(list.to_string(), ParseOptions::default());
+    }
+    let (mut rules, _) = set
+        .into_content_blocking()
+        .map_err(|()| anyhow!("content-blocking conversion failed"))?;
+    rules.truncate(WEBKIT_MAX_RULES);
+    Ok(serde_json::to_string(&rules)?)
+}
+
+/// Decides whether a resource load would be blocked.
+pub struct Matcher(Engine);
+
+impl Matcher {
+    pub fn new(lists: &[&str]) -> Matcher {
+        let mut set = FilterSet::new(false);
+        for list in lists {
+            set.add_filter_list(list.to_string(), ParseOptions::default());
+        }
+        Matcher(Engine::new_with_filter_set(set))
+    }
+
+    /// `kind` is "script", "image", "stylesheet", "sub_frame" or "other".
+    pub fn blocked(&self, resource_url: &str, page_url: &str, kind: &str) -> bool {
+        Request::new(resource_url, page_url, kind, "GET")
+            .is_ok_and(|req| self.0.check_network_request(&req).should_block())
+    }
+}
+
+/// Hosts of the blocked `(url, kind)` resources with their counts, most first.
+pub fn blocked_hosts(
+    m: &Matcher,
+    page_url: &str,
+    resources: &[(String, String)],
+) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (url, kind) in resources {
+        if m.blocked(url, page_url, kind)
+            && let Some(host) = host_of(url)
+        {
+            *counts.entry(host).or_default() += 1;
+        }
+    }
+    let mut hosts: Vec<_> = counts.into_iter().collect();
+    hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hosts
+}
+
+/// The filter lists: downloaded copies in `dir` when valid, else the bundled ones.
+pub struct Lists {
+    pub dir: PathBuf,
+}
+
+const LIST_NAMES: [(&str, &str); 2] = [("easylist", EASYLIST), ("easyprivacy", EASYPRIVACY)];
+
+fn is_valid_list(body: &str) -> bool {
+    body.starts_with("[Adblock Plus") && body.lines().count() >= MIN_LIST_LINES
+}
+
+impl Lists {
+    /// EasyList then EasyPrivacy.
+    pub fn current(&self) -> Vec<String> {
+        LIST_NAMES
+            .iter()
+            .map(|(name, bundled)| {
+                fs::read_to_string(self.path(name))
+                    .ok()
+                    .filter(|body| is_valid_list(body))
+                    .unwrap_or_else(|| bundled.to_string())
+            })
+            .collect()
+    }
+
+    /// True when the last refresh (unix seconds) was a week or more ago, or never.
+    pub fn due(&self, last: Option<u64>, now: u64) -> bool {
+        last.is_none_or(|last| now.saturating_sub(last) >= WEEK_SECS)
+    }
+
+    /// Stores a downloaded list (`name` is "easylist" or "easyprivacy") if it looks valid.
+    pub fn accept_download(&self, name: &str, body: &str) -> anyhow::Result<()> {
+        if !LIST_NAMES.iter().any(|(n, _)| *n == name) {
+            bail!("unknown list {name}");
+        }
+        if !is_valid_list(body) {
+            bail!("downloaded {name} is not a valid filter list");
+        }
+        fs::create_dir_all(&self.dir)?;
+        let tmp = self.dir.join(format!("{name}.txt.tmp"));
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, self.path(name))?;
+        Ok(())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.txt"))
+    }
+}
+
+/// Downloads a filter list.
+pub fn fetch(url: &str) -> anyhow::Result<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+    agent
+        .get(url)
+        .call()
+        .with_context(|| format!("fetching {url}"))?
+        .body_mut()
+        .read_to_string()
+        .with_context(|| format!("reading {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_list(marker: &str) -> String {
+        let mut s = String::from("[Adblock Plus 2.0]\n");
+        for i in 0..1000 {
+            s.push_str(&format!("||{marker}{i}.example^\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn converts_a_few_rules() {
+        let json = to_webkit_json(&["||ads.example^\n##.banner\n"]).unwrap();
+        let rules: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let rules = rules.as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["trigger"]["url-filter"]
+                .as_str()
+                .is_some_and(|f| f.contains(r"ads\.example"))
+        }));
+        assert!(rules.iter().any(|r| {
+            r["action"]["type"] == "css-display-none"
+                && r["action"]["selector"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(".banner"))
+        }));
+    }
+
+    #[test]
+    fn matcher_blocks_trackers() {
+        let m = Matcher::new(&["||tracker.example^"]);
+        assert!(m.blocked(
+            "https://tracker.example/t.js",
+            "https://news.org/",
+            "script"
+        ));
+        assert!(!m.blocked("https://news.org/app.js", "https://news.org/", "script"));
+    }
+
+    #[test]
+    fn blocked_hosts_counts() {
+        let m = Matcher::new(&["||tracker.example^\n||ads.example^"]);
+        let res = [
+            ("https://ads.example/a.png", "image"),
+            ("https://tracker.example/t.js", "script"),
+            ("https://tracker.example/u.js", "script"),
+            ("https://news.org/app.js", "script"),
+        ]
+        .map(|(u, k)| (u.to_string(), k.to_string()));
+        assert_eq!(
+            blocked_hosts(&m, "https://news.org/", &res),
+            vec![
+                ("tracker.example".to_string(), 2),
+                ("ads.example".to_string(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_download_keeps_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = Lists {
+            dir: dir.path().to_path_buf(),
+        };
+        let good = valid_list("good");
+        lists.accept_download("easylist", &good).unwrap();
+        assert_eq!(lists.current()[0], good);
+        assert!(lists.accept_download("easylist", "<html>oops").is_err());
+        assert_eq!(lists.current()[0], good);
+        assert_eq!(lists.current()[1], EASYPRIVACY);
+    }
+
+    #[test]
+    fn due_after_a_week() {
+        let lists = Lists {
+            dir: PathBuf::from("/nonexistent"),
+        };
+        let n = 1_000_000_000;
+        let day = 24 * 60 * 60;
+        assert!(lists.due(None, n));
+        assert!(!lists.due(Some(n), n + 6 * day));
+        assert!(lists.due(Some(n), n + 7 * day));
+    }
+
+    #[test]
+    fn bundled_lists_convert() {
+        let json = to_webkit_json(&[EASYLIST, EASYPRIVACY]).unwrap();
+        let rules: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert!(rules.len() > 10_000, "only {} rules", rules.len());
+    }
+}

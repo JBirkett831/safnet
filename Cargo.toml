@@ -6,10 +6,13 @@ license = "MIT"
 description = "SafNet, a private WebKit browser for Safyre OS"
 
 [dependencies]
+adblock = { version = "0.13", features = ["content-blocking"] }
 anyhow = "1.0.105"
 percent-encoding = "2"
 psl = "2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.157"
+ureq = "3.6.0"
 
 [lints.rust]
 unsafe_code = "deny"
