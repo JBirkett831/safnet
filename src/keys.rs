@@ -30,14 +30,14 @@ pub fn action(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<Action> {
         (true, false, false, "w") => CloseTab,
         (true, false, false, "l") => FocusAddress,
         (true, false, false, "tab") => NextTab,
-        (true, true, false, "tab") => PrevTab,
+        (true, true, false, "tab" | "iso_left_tab") => PrevTab,
         (true, false, false, "r") | (false, false, false, "f5") => Reload,
         (true, false, false, "f") => Find,
         (true, false, false, "d") => Bookmark,
         (true, false, false, "h") => ToggleBeads,
         (true, true, false, "p") => PrivateWindow,
-        (true, false, false, "equal" | "plus") => ZoomIn,
-        (true, false, false, "minus") => ZoomOut,
+        (true, _, false, "equal" | "plus" | "kp_add") => ZoomIn,
+        (true, false, false, "minus" | "kp_subtract") => ZoomOut,
         (true, false, false, "0") => ZoomReset,
         (true, false, false, n @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")) => {
             Tab(n.parse::<usize>().ok()? - 1)
@@ -74,6 +74,10 @@ mod tests {
         assert_eq!(action(true, false, false, "d"), Some(Bookmark));
         assert_eq!(action(true, false, false, "equal"), Some(ZoomIn));
         assert_eq!(action(true, false, false, "plus"), Some(ZoomIn));
+        assert_eq!(action(true, true, false, "plus"), Some(ZoomIn));
+        assert_eq!(action(true, false, false, "kp_add"), Some(ZoomIn));
+        assert_eq!(action(true, false, false, "kp_subtract"), Some(ZoomOut));
+        assert_eq!(action(true, true, false, "iso_left_tab"), Some(PrevTab));
         assert_eq!(action(true, false, false, "minus"), Some(ZoomOut));
         assert_eq!(action(false, false, true, "left"), Some(Back));
         assert_eq!(action(false, false, true, "right"), Some(Forward));

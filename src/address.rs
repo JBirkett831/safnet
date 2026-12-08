@@ -21,7 +21,7 @@ impl Search {
         let q = utf8_percent_encode(query, QUERY).to_string();
         match self {
             Search::DuckDuckGo => format!("https://duckduckgo.com/?q={q}"),
-            Search::Startpage => format!("https://www.startpage.com/do/search?q={q}"),
+            Search::Startpage => format!("https://www.startpage.com/sp/search?query={q}"),
             Search::Brave => format!("https://search.brave.com/search?q={q}"),
             Search::Custom(template) => template.replace("%s", &q),
         }
@@ -117,7 +117,7 @@ mod tests {
         );
         assert_eq!(
             Search::Startpage.url_for("q"),
-            "https://www.startpage.com/do/search?q=q"
+            "https://www.startpage.com/sp/search?query=q"
         );
     }
 }
