@@ -501,9 +501,12 @@ impl Chrome {
         if tuck > 0.0 && near(&base.bar, x, y, NEAR_PX) {
             self.untuck();
         }
-        let s = self.imp().st.borrow().scroll;
+        let (s, hovered) = {
+            let st = self.imp().st.borrow();
+            (st.scroll, st.hovered)
+        };
         self.set_hovered(if tuck == 0.0 {
-            bead_at(&base, s, x, y)
+            hover_at(&base, s, hovered, x, y)
         } else {
             None
         });

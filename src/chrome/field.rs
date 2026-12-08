@@ -139,15 +139,28 @@ impl Chrome {
         self.show_popup(Popup::Suggest, panels::suggestions(&items, sel, pick));
     }
 
+    /// ↑/↓ in the field: pick a suggestion, or the previous/next match.
     pub(super) fn pick_step(&self, down: bool) {
-        {
-            let mut st = self.st();
-            if st.mode != Mode::Edit {
-                return;
+        let mode = self.imp().st.borrow().mode;
+        match mode {
+            Mode::Edit => {
+                {
+                    let mut st = self.st();
+                    st.sel = panels::step(st.sel, st.suggestions.len(), down);
+                }
+                self.show_suggestions();
             }
-            st.sel = panels::step(st.sel, st.suggestions.len(), down);
+            Mode::Find => {
+                if let Some((fc, _)) = self.imp().finder.borrow().as_ref() {
+                    if down {
+                        fc.search_next();
+                    } else {
+                        fc.search_previous();
+                    }
+                }
+            }
+            Mode::View => {}
         }
-        self.show_suggestions();
     }
 
     /// Enter in the field: load, or next (previous with Shift) match.

@@ -149,6 +149,21 @@ pub fn bead_at(l: &Layout, s: f64, x: f64, y: f64) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// The bead to hover at (`x`, `y`): the hovered one stays hovered while the
+/// pointer is on its ×, which reaches outside the bead.
+pub fn hover_at(l: &Layout, s: f64, hovered: Option<usize>, x: f64, y: f64) -> Option<usize> {
+    let on_close = |i: usize| {
+        l.beads.get(i).is_some_and(|c| {
+            let (cx, cy) = close_spot(c);
+            (cx - x).hypot(cy - y) <= CLOSE_R
+        })
+    };
+    match hovered {
+        Some(i) if on_close(i) => Some(i),
+        _ => bead_at(l, s, x, y),
+    }
+}
+
 /// The centre of the × on bead `c`.
 pub fn close_spot(c: &Circle) -> (f64, f64) {
     (c.x + c.r * 0.7, c.y - c.r * 0.7)
@@ -451,6 +466,33 @@ mod tests {
         let ls = oval(40, s);
         assert!(ls.beads[0].x < lo - 1.0);
         assert_eq!(bead_at(&ls, s, ls.beads[0].x, ls.beads[0].y), None);
+    }
+
+    #[test]
+    fn hover_stays_on_the_close_spot() {
+        let l = oval(5, 0.0);
+        let b = l.beads[2];
+        let (cx, cy) = close_spot(&b);
+        // The ×'s outer edge lies outside the bead.
+        let (ox, oy) = (cx + CLOSE_R * 0.7, cy - CLOSE_R * 0.7);
+        assert!((ox - b.x).hypot(oy - b.y) > b.r);
+        assert_eq!(bead_at(&l, 0.0, ox, oy), None);
+        assert_eq!(hover_at(&l, 0.0, Some(2), ox, oy), Some(2));
+        assert_eq!(
+            hit(&l, &bar_parts(l.bar, 0.0), 0.0, Some(2), ox, oy),
+            Some(Hit::Close(2))
+        );
+        // Not hovered yet: the outer × area hovers nothing.
+        assert_eq!(hover_at(&l, 0.0, None, ox, oy), None);
+        // Over a bead: that bead.
+        assert_eq!(
+            hover_at(&l, 0.0, Some(2), l.beads[1].x, l.beads[1].y),
+            Some(1)
+        );
+        // Away from both: nothing.
+        assert_eq!(hover_at(&l, 0.0, Some(2), b.x, b.y - 40.0), None);
+        // A stale index is ignored.
+        assert_eq!(hover_at(&l, 0.0, Some(9), ox, oy), None);
     }
 
     #[test]
