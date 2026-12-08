@@ -11,9 +11,9 @@ use gtk::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, WebsiteData, WebsiteDataTypes};
 
 use crate::blocking::{self, Lists, Matcher};
-use crate::privacy::to_forget;
+use crate::privacy::{ThirdParty, cookie_policy, to_forget};
 use crate::store::Store;
-use crate::web::{FILTER_ID, Sessions};
+use crate::web::{self, FILTER_ID, Sessions};
 use crate::window::BrowserWindow;
 
 const APP_ID: &str = "org.safyre.SafNet";
@@ -65,6 +65,21 @@ pub fn list_hash(lists: &[&str]) -> String {
         list.bytes().for_each(&mut eat);
     }
     format!("{h:016x}")
+}
+
+/// Cookie policies for the [normal, private] sessions: the active window's session follows
+/// its current tab's site; the other session refuses third-party cookies.
+pub fn session_policies(
+    active_private: bool,
+    site: &str,
+    allowed: &HashSet<String>,
+) -> [ThirdParty; 2] {
+    let own = cookie_policy(site, allowed);
+    if active_private {
+        [ThirdParty::Refuse, own]
+    } else {
+        [own, ThirdParty::Refuse]
+    }
 }
 
 fn now_secs() -> u64 {
@@ -401,6 +416,11 @@ impl App {
         };
         self.set_pref("cleanup_pending", "1");
         self.cleaning.set(true);
+        // Favicons aren't website data and can't be removed per site: forget them all
+        // (kept sites fetch theirs again).
+        if let Some(icons) = manager.favicon_database() {
+            icons.clear();
+        }
         let app = self.clone();
         let finish = move |ok: bool| {
             // Still pending if it failed or a normal window opened meanwhile.
@@ -448,6 +468,14 @@ impl App {
         });
     }
 
+    /// Sets both sessions' third-party cookie policy from the active window's current tab.
+    pub fn update_cookie_policy(&self, active: &BrowserWindow) {
+        let site = active.current_site();
+        let policies = session_policies(active.private, &site, &active.store.allowed());
+        web::set_third_party(&self.sessions.normal, policies[0]);
+        web::set_third_party(&self.sessions.private, policies[1]);
+    }
+
     /// Clears history and all website data, kept sites included.
     pub fn forget_everything(&self) {
         if let Err(e) = self.store.clear_history() {
@@ -455,6 +483,9 @@ impl App {
         }
         for session in [&self.sessions.normal, &self.sessions.private] {
             if let Some(manager) = session.website_data_manager() {
+                if let Some(icons) = manager.favicon_database() {
+                    icons.clear();
+                }
                 manager.clear(
                     WebsiteDataTypes::ALL,
                     glib::TimeSpan::from_seconds(0),
@@ -538,6 +569,25 @@ mod tests {
                 urls: s(&["--private"])
             }
         );
+    }
+
+    #[test]
+    fn only_the_active_windows_session_follows_its_site() {
+        let allowed: HashSet<String> = ["bank.co.uk".to_string()].into();
+        use ThirdParty::*;
+        assert_eq!(
+            session_policies(false, "bank.co.uk", &allowed),
+            [Allow, Refuse]
+        );
+        assert_eq!(
+            session_policies(false, "news.com", &allowed),
+            [Refuse, Refuse]
+        );
+        assert_eq!(
+            session_policies(true, "bank.co.uk", &allowed),
+            [Refuse, Allow]
+        );
+        assert_eq!(session_policies(true, "", &allowed), [Refuse, Refuse]);
     }
 
     #[test]

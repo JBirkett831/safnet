@@ -175,7 +175,7 @@ impl BrowserWindow {
         let me = self.me.clone();
         self.window.connect_is_active_notify(move |win| {
             if let (true, Some(w)) = (win.is_active(), me.upgrade()) {
-                w.apply_cookie_policy();
+                w.app.update_cookie_policy(&w);
             }
         });
         let me = self.me.clone();
@@ -407,11 +407,18 @@ impl BrowserWindow {
         }
     }
 
-    fn apply_cookie_policy(&self) {
+    /// The site of the current tab, or "".
+    pub fn current_site(&self) -> String {
         let url = self.tabs.borrow().current().map(|t| t.url.clone());
-        let site = site_of_url(&url.unwrap_or_default());
-        let policy = privacy::cookie_policy(&site, &self.store.allowed());
-        web::set_third_party(self.app.sessions.get(self.private), policy);
+        site_of_url(&url.unwrap_or_default())
+    }
+
+    /// The cookie policy is session-wide: only the app's active window sets it.
+    fn apply_cookie_policy(&self) {
+        let active = self.app.gtk.active_window();
+        if active.is_some_and(|a| &a == self.window.upcast_ref::<gtk::Window>()) {
+            self.app.update_cookie_policy(self);
+        }
     }
 
     fn show_current(&self) {
