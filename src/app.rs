@@ -11,6 +11,8 @@ use gtk::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, WebsiteData, WebsiteDataTypes};
 
 use crate::blocking::{self, Lists, Matcher};
+use crate::chrome::Chrome;
+use crate::downloads::Downloads;
 use crate::privacy::{ThirdParty, cookie_policy, to_forget};
 use crate::store::Store;
 use crate::web::{self, FILTER_ID, Sessions};
@@ -23,6 +25,13 @@ const LIST_URLS: [(&str, &str); 2] = [
         "easyprivacy",
         "https://easylist.to/easylist/easyprivacy.txt",
     ),
+];
+/// What "Yes" to "Make SafNet your default browser?" runs.
+pub const MAKE_DEFAULT: [&str; 4] = [
+    "xdg-settings",
+    "set",
+    "default-web-browser",
+    "safnet.desktop",
 ];
 /// How long quitting waits for the website data cleanup.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -138,6 +147,10 @@ pub struct App {
     pub sessions: Sessions,
     /// The normal (on-disk) store; private windows have their own in memory.
     pub store: Rc<Store>,
+    /// This session's downloads (never saved).
+    pub downloads: Rc<Downloads>,
+    /// The first-run question was shown in this run.
+    asked_default: Cell<bool>,
     lists: PathBuf,
     filters: UserContentFilterStore,
     filter: RefCell<Option<UserContentFilter>>,
@@ -161,10 +174,18 @@ impl App {
             Store::memory()
         });
         let filters = cache.join("filters");
+        let sessions = Sessions::new(&data, &cache);
+        let downloads = Downloads::new();
+        downloads.watch(&sessions.normal, false);
+        downloads.watch(&sessions.private, true);
+        let store = Rc::new(store);
+        web::register_newtab(store.clone());
         Rc::new(App {
             gtk: gtk_app.clone(),
-            sessions: Sessions::new(&data, &cache),
-            store: Rc::new(store),
+            sessions,
+            store,
+            downloads,
+            asked_default: Cell::new(false),
             lists: data.join("lists"),
             filters: UserContentFilterStore::new(&filters.to_string_lossy()),
             filter: RefCell::new(None),
@@ -189,6 +210,14 @@ impl App {
             let windows = app.windows.borrow();
             if let Some(w) = windows.iter().find(|w| w.number == number) {
                 w.chrome.set_outline(outline);
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.downloads.on_change(move || {
+            if let Some(app) = me.upgrade() {
+                for w in app.windows.borrow().iter() {
+                    w.chrome.downloads_changed();
+                }
             }
         });
         let hold = self.gtk.hold();
@@ -271,7 +300,41 @@ impl App {
         self.next_number.set(number + 1);
         let w = BrowserWindow::new(self, private, number, urls);
         w.window.present();
+        if !private
+            && self.store.pref("asked_default").is_none()
+            && !self.asked_default.replace(true)
+        {
+            w.chrome.ask_default();
+        }
         self.windows.borrow_mut().push(w);
+    }
+
+    /// Either answer means the question isn't asked again; Yes runs `MAKE_DEFAULT`
+    /// and tells `chrome` if that failed.
+    pub fn answer_default(&self, yes: bool, chrome: &Chrome) {
+        self.set_pref("asked_default", "1");
+        if !yes {
+            return;
+        }
+        let argv: Vec<&std::ffi::OsStr> = MAKE_DEFAULT.iter().map(std::ffi::OsStr::new).collect();
+        let quiet = gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE;
+        match gio::Subprocess::newv(&argv, quiet) {
+            Ok(p) => {
+                let chrome = chrome.downgrade();
+                p.wait_check_async(gio::Cancellable::NONE, move |r| {
+                    if let Err(e) = r {
+                        eprintln!("safnet: making SafNet the default browser: {e}");
+                        if let Some(c) = chrome.upgrade() {
+                            c.default_failed();
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("safnet: making SafNet the default browser: {e}");
+                chrome.default_failed();
+            }
+        }
     }
 
     pub fn window_closed(self: &Rc<Self>, number: usize) {
@@ -598,6 +661,14 @@ mod tests {
             [Refuse, Allow]
         );
         assert_eq!(session_policies(true, "", &allowed), [Refuse, Refuse]);
+    }
+
+    #[test]
+    fn yes_sets_the_default_browser_for_our_desktop_file() {
+        assert_eq!(
+            MAKE_DEFAULT.join(" "),
+            "xdg-settings set default-web-browser safnet.desktop"
+        );
     }
 
     #[test]

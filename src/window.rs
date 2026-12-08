@@ -13,6 +13,7 @@ use crate::address::{Search, resolve};
 use crate::app::App;
 use crate::blocking::blocked_hosts;
 use crate::chrome::Chrome;
+use crate::downloads::Downloads;
 use crate::keys::{self, Action};
 use crate::privacy;
 use crate::site::{host_of, site_of};
@@ -132,6 +133,10 @@ impl BrowserWindow {
             w.tabs.borrow_mut().switch(id);
         }
         w.show_current();
+        if urls.is_empty() {
+            // The new tab page, with the address field ready.
+            w.chrome.edit();
+        }
         w
     }
 
@@ -248,6 +253,16 @@ impl BrowserWindow {
         }
     }
 
+    /// The app's downloads (this session's list).
+    pub fn downloads(&self) -> Rc<Downloads> {
+        self.app.downloads.clone()
+    }
+
+    /// The first-run question's answer.
+    pub fn answer_default(&self, yes: bool) {
+        self.app.answer_default(yes, &self.chrome);
+    }
+
     pub fn forget_everything(&self) {
         self.app.forget_everything();
     }
@@ -290,10 +305,8 @@ impl BrowserWindow {
         self.connect_view(id, &view);
         self.stack.add_child(&web);
         self.views.borrow_mut().insert(id, view);
-        let url = self.tab_url(id);
-        if related.is_none() && !url.starts_with("safnet://") {
-            // safnet://newtab stays blank until the new tab page exists.
-            web.load_uri(&url);
+        if related.is_none() {
+            web.load_uri(&self.tab_url(id));
         }
         web
     }

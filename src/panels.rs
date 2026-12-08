@@ -1,5 +1,8 @@
 //! The glass lists above the bar: address suggestions, the blocked list with
-//! its site buttons, the search engine choice, and the forget-everything confirm.
+//! its site buttons, the search engine choice, the forget-everything confirm,
+//! downloads and the first-run default browser question.
+
+use crate::downloads::{self, Download, RowAction};
 
 /// What a panel button asks the window to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +19,10 @@ pub enum PanelAction {
     Forget,
     /// Forget everything now.
     ForgetNow,
+    /// A Downloads panel button for download `.0` of the app's list.
+    Download(usize, RowAction),
+    /// The first-run question: make SafNet the default browser (true) or not now.
+    MakeDefault(bool),
     Cancel,
 }
 
@@ -27,6 +34,8 @@ pub const SEARCH_CHOICES: [(&str, &str); 3] = [
 ];
 
 pub const CONFIRM_QUESTION: &str = "Forget all history and sign-ins?";
+pub const DEFAULT_QUESTION: &str = "Make SafNet your default browser?";
+pub const DEFAULT_FAILED: &str = "Couldn't make SafNet the default browser.";
 
 /// The blocked panel's buttons for the current `site` ("" for none).
 /// Private windows keep no sign-ins, so they get no keep buttons.
@@ -173,15 +182,67 @@ pub fn search(pref: Option<&str>, on: OnAction) -> gtk::Widget {
 
 /// "Forget all history and sign-ins?" with Cancel (focused first) and Forget.
 pub fn confirm(on: OnAction) -> gtk::Widget {
+    let no = ("Cancel", PanelAction::Cancel);
+    let yes = ("Forget", PanelAction::ForgetNow);
+    let (b, forget) = ask(CONFIRM_QUESTION, no, yes, &on);
+    forget.add_css_class("destructive");
+    b.upcast()
+}
+
+/// A question with "No"-like (focused first) and "Yes"-like buttons.
+fn ask(
+    question: &str,
+    no: (&str, PanelAction),
+    yes: (&str, PanelAction),
+    on: &OnAction,
+) -> (gtk::Box, gtk::Button) {
     let b = list();
-    b.append(&label(CONFIRM_QUESTION, "heading"));
+    b.append(&label(question, "heading"));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.set_halign(gtk::Align::End);
-    row.append(&button("Cancel", PanelAction::Cancel, &on));
-    let forget = button("Forget", PanelAction::ForgetNow, &on);
-    forget.add_css_class("destructive");
-    row.append(&forget);
+    row.append(&button(no.0, no.1, on));
+    let yes = button(yes.0, yes.1, on);
+    row.append(&yes);
     b.append(&row);
+    (b, yes)
+}
+
+/// "Make SafNet your default browser?" with Not now (focused first) and Yes.
+pub fn make_default(on: OnAction) -> gtk::Widget {
+    let no = ("Not now", PanelAction::MakeDefault(false));
+    let yes = ("Yes", PanelAction::MakeDefault(true));
+    ask(DEFAULT_QUESTION, no, yes, &on).0.upcast()
+}
+
+/// A quiet note with an OK button.
+pub fn notice(text: &str, on: OnAction) -> gtk::Widget {
+    let b = list();
+    b.append(&label(text, "row"));
+    let ok = button("OK", PanelAction::Cancel, &on);
+    ok.set_halign(gtk::Align::End);
+    b.append(&ok);
+    b.upcast()
+}
+
+/// The session's downloads (index in the app's list, download), newest last.
+pub fn downloads(items: &[(usize, Download)], on: OnAction) -> gtk::Widget {
+    let b = list();
+    b.append(&label("Downloads", "heading"));
+    if items.is_empty() {
+        b.append(&label("Nothing downloaded yet", "row"));
+    }
+    for (i, d) in items {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("row");
+        let name = label(&d.name, "");
+        name.set_hexpand(true);
+        row.append(&name);
+        row.append(&label(&downloads::status(d), "dim"));
+        for (text, act) in downloads::row_actions(d) {
+            row.append(&button(text, PanelAction::Download(*i, act), &on));
+        }
+        b.append(&row);
+    }
     b.upcast()
 }
 

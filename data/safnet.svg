@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- SafNet: a glass drop with a small wave. Greyscale, like the rest of Safyre. -->
+  <defs>
+    <radialGradient id="glass" cx="0.4" cy="0.36" r="0.68">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#ececea"/>
+      <stop offset="1" stop-color="#c4c4c2"/>
+    </radialGradient>
+    <clipPath id="inside">
+      <ellipse cx="64" cy="64" rx="57" ry="47"/>
+    </clipPath>
+  </defs>
+  <ellipse cx="64" cy="64" rx="58" ry="48" fill="url(#glass)" stroke="#b4b4b2" stroke-width="2"/>
+  <ellipse cx="64" cy="64" rx="53" ry="43" fill="none" stroke="#ffffff" stroke-width="1.5" opacity="0.9"/>
+  <ellipse cx="46" cy="40" rx="16" ry="7" fill="#ffffff" opacity="0.8" transform="rotate(-18 46 40)"/>
+  <path d="M14 84 C 30 74 42 74 56 82 S 84 92 98 82 S 112 76 116 78" fill="none"
+        stroke="#8a8a88" stroke-width="4" stroke-linecap="round" clip-path="url(#inside)"/>
+</svg>

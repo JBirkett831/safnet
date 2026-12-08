@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=SafNet
+GenericName=Web Browser
+Comment=A private web browser for Safyre OS
+Exec=safnet %U
+Icon=safnet
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=org.safyre.SafNet
+Actions=new-private-window;
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=safnet --private

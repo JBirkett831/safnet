@@ -1,12 +1,19 @@
 //! WebKit glue: network sessions, web views with their settings, filter and scripts.
 
 use std::path::Path;
+use std::rc::Rc;
+
+use gtk::{gio, glib};
 
 use webkit6::prelude::*;
 use webkit6::{
     CookieAcceptPolicy, CookiePersistentStorage, NetworkSession, Settings, UserContentFilter,
-    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebView,
+    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
+    WebView,
 };
+
+use crate::newtab;
+use crate::store::Store;
 
 use crate::privacy::ThirdParty;
 
@@ -47,6 +54,30 @@ impl Sessions {
     pub fn get(&self, private: bool) -> &NetworkSession {
         if private { &self.private } else { &self.normal }
     }
+}
+
+/// Serves safnet://newtab (the new tab page, with `store`'s bookmarks) to every
+/// view: all of them use the default web context, whichever session they're in.
+pub fn register_newtab(store: Rc<Store>) {
+    let Some(context) = WebContext::default() else {
+        return;
+    };
+    // Web pages can't show or frame our pages.
+    if let Some(security) = context.security_manager() {
+        security.register_uri_scheme_as_display_isolated("safnet");
+    }
+    context.register_uri_scheme("safnet", move |req| {
+        let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
+        if uri.trim_end_matches('/') == "safnet://newtab" {
+            let page = glib::Bytes::from_owned(newtab::html(&store.bookmarks()).into_bytes());
+            let len = page.len() as i64;
+            let stream = gio::MemoryInputStream::from_bytes(&page);
+            req.finish(&stream, len, Some("text/html"));
+        } else {
+            let mut e = glib::Error::new(gio::IOErrorEnum::NotFound, "No such SafNet page");
+            req.finish_error(&mut e);
+        }
+    });
 }
 
 /// WebKit's cookie policy is per session.

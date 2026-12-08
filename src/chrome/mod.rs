@@ -9,6 +9,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, glib};
 use webkit6::prelude::*;
 
+use crate::downloads::{self, RowAction};
 use crate::keys::Action;
 use crate::outline::{self, Layout, Outline, Rect};
 use crate::panels::{self, PanelAction};
@@ -80,6 +81,9 @@ enum Popup {
     Blocked,
     Search,
     Confirm,
+    Downloads,
+    /// The first-run default browser question (or its failure note).
+    Default,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -244,6 +248,7 @@ impl Chrome {
         w.window.add_controller(away);
 
         self.watch_theme();
+        self.downloads_changed();
         self.debug_panel();
         self.refresh();
     }
@@ -454,6 +459,13 @@ impl Chrome {
                 }
             }
             (Hit::Plus, 1) => w.act(Action::NewTab),
+            (Hit::Progress, 1) => {
+                if self.imp().st.borrow().popup == Popup::Downloads {
+                    self.close_popup();
+                } else {
+                    self.open_downloads();
+                }
+            }
             (Hit::Back, 1) => w.act(Action::Back),
             (Hit::Forward, 1) => w.act(Action::Forward),
             (Hit::Star, 1) => w.act(Action::Bookmark),
@@ -630,7 +642,7 @@ impl Chrome {
         widget.set_parent(self);
         *self.imp().popup.borrow_mut() = Some(widget.clone());
         self.st().popup = kind;
-        if kind == Popup::Confirm {
+        if matches!(kind, Popup::Confirm | Popup::Default) {
             widget.child_focus(gtk::DirectionType::TabForward);
         }
         self.untuck();
@@ -684,6 +696,42 @@ impl Chrome {
         self.show_popup(Popup::Confirm, panels::confirm(self.on_action()));
     }
 
+    /// The app's downloads changed: the bead, and the panel if it's open.
+    pub fn downloads_changed(&self) {
+        let Some(w) = self.win() else { return };
+        self.set_download(downloads::bead(&w.downloads().list(), w.private));
+        if self.imp().st.borrow().popup == Popup::Downloads {
+            self.open_downloads();
+        }
+    }
+
+    fn open_downloads(&self) {
+        let Some(w) = self.win() else { return };
+        let list = w.downloads();
+        let items: Vec<_> = list
+            .list()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, d)| d.private == w.private)
+            .collect();
+        self.show_popup(
+            Popup::Downloads,
+            panels::downloads(&items, self.on_action()),
+        );
+        list.mark_seen(w.private);
+    }
+
+    /// First run: "Make SafNet your default browser?"
+    pub fn ask_default(&self) {
+        self.show_popup(Popup::Default, panels::make_default(self.on_action()));
+    }
+
+    /// Making SafNet the default browser didn't work.
+    pub fn default_failed(&self) {
+        let note = panels::notice(panels::DEFAULT_FAILED, self.on_action());
+        self.show_popup(Popup::Default, note);
+    }
+
     fn panel_action(&self, a: PanelAction) {
         let Some(w) = self.win() else { return };
         let site = w.current_site();
@@ -707,6 +755,24 @@ impl Chrome {
             PanelAction::ForgetNow => {
                 w.forget_everything();
                 self.close_popup();
+            }
+            PanelAction::Download(i, act) => {
+                let list = w.downloads();
+                match act {
+                    RowAction::Cancel => list.cancel(i),
+                    RowAction::Open | RowAction::Show => {
+                        self.close_popup();
+                        if act == RowAction::Open {
+                            list.open(i);
+                        } else {
+                            list.show(i);
+                        }
+                    }
+                }
+            }
+            PanelAction::MakeDefault(yes) => {
+                self.close_popup();
+                w.answer_default(yes);
             }
             PanelAction::Cancel => self.close_popup(),
         }
@@ -775,7 +841,8 @@ impl Chrome {
         }
     }
 
-    /// SAFNET_DEBUG_PANEL=blocked|search|confirm|hover|edit opens that after 4 s (for screenshots).
+    /// SAFNET_DEBUG_PANEL=blocked|search|confirm|hover|edit|downloads|default-yes opens
+    /// that (default-yes: answers the first-run question Yes) after 4 s (for screenshots).
     fn debug_panel(&self) {
         let Ok(what) = std::env::var("SAFNET_DEBUG_PANEL") else {
             return;
@@ -788,6 +855,8 @@ impl Chrome {
                 "search" => c.open_search(),
                 "confirm" => c.confirm_forget(),
                 "edit" => c.edit(),
+                "downloads" => c.open_downloads(),
+                "default-yes" => c.panel_action(PanelAction::MakeDefault(true)),
                 "hover" => {
                     let cur = c.imp().st.borrow().info.current;
                     c.set_hovered(cur);

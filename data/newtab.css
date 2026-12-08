@@ -1,0 +1,61 @@
+:root { color-scheme: light dark; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: #f8f8f6;
+  color: #444;
+  font: 13px system-ui, sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+main {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 22px 18px;
+  max-width: 640px;
+  padding: 40px 24px 140px;
+}
+a {
+  width: 84px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 14px;
+  padding: 8px 2px;
+  outline: none;
+}
+a:hover, a:focus-visible { background: rgba(0, 0, 0, 0.04); }
+.bead {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  color: #666;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #f1f1ef 45%, #d9d9d6 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+a:hover .bead { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 2px 8px rgba(0, 0, 0, 0.2); }
+.name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.empty { opacity: 0.6; }
+@media (prefers-color-scheme: dark) {
+  body { background: #1e1e20; color: #eee; }
+  a:hover, a:focus-visible { background: rgba(255, 255, 255, 0.07); }
+  .bead {
+    color: #ddd;
+    background: radial-gradient(circle at 35% 30%, #5a5a5e 0%, #3a3a3d 50%, #2a2a2c 100%);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 4px rgba(0, 0, 0, 0.5);
+  }
+}
