@@ -256,7 +256,9 @@ fn ask_destination(me: Weak<Downloads>, job: &webkit6::Download, name: &str, pri
         }
         _ => job.cancel(),
     };
-    // For offscreen checks, where no picker can be answered.
+    // For offscreen checks, where no picker can be answered. Debug builds only:
+    // a release build always asks.
+    #[cfg(debug_assertions)]
     if let Some(dir) = std::env::var_os("SAFNET_DEBUG_SAVE_TO") {
         return chosen(Some(PathBuf::from(dir).join(name)));
     }

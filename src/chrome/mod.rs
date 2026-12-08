@@ -249,6 +249,7 @@ impl Chrome {
 
         self.watch_theme();
         self.downloads_changed();
+        #[cfg(debug_assertions)]
         self.debug_panel();
         self.refresh();
     }
@@ -843,6 +844,8 @@ impl Chrome {
 
     /// SAFNET_DEBUG_PANEL=blocked|search|confirm|hover|edit|downloads|default-yes opens
     /// that (default-yes: answers the first-run question Yes) after 4 s (for screenshots).
+    /// Debug builds only.
+    #[cfg(debug_assertions)]
     fn debug_panel(&self) {
         let Ok(what) = std::env::var("SAFNET_DEBUG_PANEL") else {
             return;
