@@ -1,0 +1,13 @@
+[package]
+name = "safnet"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "SafNet, a private WebKit browser for Safyre OS"
+
+[dependencies]
+percent-encoding = "2"
+psl = "2"
+
+[lints.rust]
+unsafe_code = "deny"
