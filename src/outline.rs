@@ -83,6 +83,11 @@ pub struct Layout {
     pub bead_scroll_max: f64,
 }
 
+/// How far down the bar and beads move at `tuck` (0 = home, 1 = away).
+pub fn tuck_drop(tuck: f64) -> f64 {
+    tuck.clamp(0.0, 1.0) * (BAR_H + 3.0 * BEAD_R + MARGIN)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn layout(
     o: &Outline,
@@ -175,7 +180,7 @@ pub fn layout(
             .unwrap_or(shown_bottom)
     };
 
-    let drop = fin(tuck).clamp(0.0, 1.0) * (BAR_H + 3.0 * BEAD_R + MARGIN);
+    let drop = tuck_drop(fin(tuck));
     let down = |c: Circle| Circle { y: c.y + drop, ..c };
     Layout {
         bar: Rect {

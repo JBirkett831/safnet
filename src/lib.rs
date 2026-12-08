@@ -1,8 +1,10 @@
 pub mod address;
 pub mod app;
 pub mod blocking;
+pub mod chrome;
 pub mod keys;
 pub mod outline;
+pub mod panels;
 pub mod privacy;
 pub mod site;
 pub mod store;

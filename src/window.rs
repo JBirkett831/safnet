@@ -12,6 +12,7 @@ use webkit6::{LoadEvent, WebView};
 use crate::address::{Search, resolve};
 use crate::app::App;
 use crate::blocking::blocked_hosts;
+use crate::chrome::Chrome;
 use crate::keys::{self, Action};
 use crate::privacy;
 use crate::site::{host_of, site_of};
@@ -63,10 +64,11 @@ pub struct BrowserWindow {
     pub window: gtk::ApplicationWindow,
     pub overlay: gtk::Overlay,
     pub stack: gtk::Stack,
-    /// Placeholder address field until Task 8's bar.
-    address: gtk::Entry,
+    pub chrome: Chrome,
     pub tabs: RefCell<Tabs>,
     views: RefCell<HashMap<TabId, Rc<View>>>,
+    /// The window's own store: the app's, or an in-memory one for private windows
+    /// (which read allowed sites and bookmarks from the app's, and write no history).
     pub store: Rc<Store>,
     pub private: bool,
     pub number: usize,
@@ -78,14 +80,8 @@ impl BrowserWindow {
         let stack = gtk::Stack::new();
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&stack));
-        let address = gtk::Entry::builder()
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::End)
-            .width_request(480)
-            .margin_bottom(24)
-            .visible(false)
-            .build();
-        overlay.add_overlay(&address);
+        let chrome = Chrome::new(&stack);
+        overlay.add_overlay(&chrome);
         let window = gtk::ApplicationWindow::builder()
             .application(&app.gtk)
             .title(if private {
@@ -95,6 +91,8 @@ impl BrowserWindow {
             })
             .default_width(1200)
             .default_height(800)
+            // meniscus draws the drop: no title strip.
+            .decorated(false)
             .child(&overlay)
             .build();
         let store = if private {
@@ -108,7 +106,7 @@ impl BrowserWindow {
             window,
             overlay,
             stack,
-            address,
+            chrome,
             tabs: RefCell::new(Tabs::new()),
             views: RefCell::new(HashMap::new()),
             store,
@@ -116,6 +114,7 @@ impl BrowserWindow {
             number,
         });
         w.connect_window();
+        w.chrome.attach(&w);
         let first = w.tabs.borrow().current().map(|t| t.id);
         if let (Some(id), Some(url)) = (first, urls.first()) {
             let url = w.resolve(url);
@@ -151,27 +150,18 @@ impl BrowserWindow {
                 &name.to_lowercase(),
             );
             match action {
-                // Escape still reaches the page.
-                Some(a) if a != Action::Escape => {
-                    w.act(a);
-                    glib::Propagation::Stop
-                }
+                // Escape reaches the page unless it closed a panel or the field.
+                Some(Action::Escape) if !w.chrome.escape() => glib::Propagation::Proceed,
+                Some(Action::Escape) => glib::Propagation::Stop,
                 Some(a) => {
                     w.act(a);
-                    glib::Propagation::Proceed
+                    glib::Propagation::Stop
                 }
                 None => glib::Propagation::Proceed,
             }
         });
         self.window.add_controller(keys);
 
-        let me = self.me.clone();
-        self.address.connect_activate(move |entry| {
-            if let Some(w) = me.upgrade() {
-                w.load(&entry.text());
-                entry.set_visible(false);
-            }
-        });
         let me = self.me.clone();
         self.window.connect_is_active_notify(move |win| {
             if let (true, Some(w)) = (win.is_active(), me.upgrade()) {
@@ -208,6 +198,69 @@ impl BrowserWindow {
     fn current_view(&self) -> Option<Rc<View>> {
         let id = self.tabs.borrow().current()?.id;
         self.views.borrow().get(&id).cloned()
+    }
+
+    pub fn current_web(&self) -> Option<WebView> {
+        self.current_view().map(|v| v.web.clone())
+    }
+
+    /// The app's on-disk store (bookmarks, allowed and kept sites, prefs).
+    pub fn main_store(&self) -> Rc<Store> {
+        self.app.store.clone()
+    }
+
+    /// Allowed sites: the app's, plus a private window's own.
+    pub fn allowed_sites(&self) -> std::collections::HashSet<String> {
+        let mut all = self.app.store.allowed();
+        if self.private {
+            all.extend(self.store.allowed());
+        }
+        all
+    }
+
+    /// Allows (or blocks again) a site. A private window's allow stays in memory;
+    /// blocking again there touches the app's store only if it allowed the site.
+    pub fn set_allowed(&self, site: &str, allowed: bool) {
+        let mut stores = vec![&self.store];
+        if self.private && !allowed && self.app.store.allowed().contains(site) {
+            stores.push(&self.app.store);
+        }
+        for store in stores {
+            if let Err(e) = store.allow(site, allowed) {
+                eprintln!("safnet: allowing {site}: {e}");
+            }
+        }
+        for view in self.views.borrow().values() {
+            self.refilter(view, false);
+        }
+        self.apply_cookie_policy();
+        if let Some(v) = self.current_view() {
+            v.web.reload();
+        }
+    }
+
+    /// Keeps (or stops keeping) a site's sign-in; never from a private window.
+    pub fn set_kept(&self, site: &str, kept: bool) {
+        if !self.private
+            && let Err(e) = self.app.store.keep(site, kept)
+        {
+            eprintln!("safnet: keeping {site}: {e}");
+        }
+    }
+
+    pub fn forget_everything(&self) {
+        self.app.forget_everything();
+    }
+
+    pub fn focus_page(&self) {
+        if let Some(v) = self.current_view() {
+            v.web.grab_focus();
+        }
+    }
+
+    pub fn switch_tab(&self, id: TabId) {
+        self.tabs.borrow_mut().switch(id);
+        self.show_current();
     }
 
     /// Blocked hosts with counts on the current tab's page.
@@ -274,15 +327,22 @@ impl BrowserWindow {
                 {
                     eprintln!("safnet: history: {e}");
                 }
+                w.chrome.refresh();
                 w.debug(&format!("title {title:?}"));
             }
         });
         let me = self.me.clone();
         web.connect_estimated_load_progress_notify(move |web| {
-            if let Some(w) = me.upgrade()
-                && let Some(tab) = w.tabs.borrow_mut().get_mut(id)
-            {
-                tab.loading = web.is_loading();
+            if let Some(w) = me.upgrade() {
+                let loading = web.is_loading();
+                let changed = w
+                    .tabs
+                    .borrow_mut()
+                    .get_mut(id)
+                    .map(|tab| std::mem::replace(&mut tab.loading, loading) != loading);
+                if changed == Some(true) {
+                    w.chrome.refresh();
+                }
             }
         });
         let me = self.me.clone();
@@ -292,10 +352,11 @@ impl BrowserWindow {
                 down.set_format(gdk::MemoryFormat::R8g8b8a8);
                 main_colour(&down.download_bytes().0)
             });
-            if let Some(w) = me.upgrade()
-                && let Some(tab) = w.tabs.borrow_mut().get_mut(id)
-            {
-                tab.colour = colour;
+            if let Some(w) = me.upgrade() {
+                if let Some(tab) = w.tabs.borrow_mut().get_mut(id) {
+                    tab.colour = colour;
+                }
+                w.chrome.refresh();
             }
         });
         let me = self.me.clone();
@@ -304,6 +365,11 @@ impl BrowserWindow {
             if let Some(tab) = w.tabs.borrow_mut().get_mut(id) {
                 tab.loading = event != LoadEvent::Finished;
             }
+            let current = w.tabs.borrow().current().is_some_and(|t| t.id == id);
+            if event == LoadEvent::Started && current {
+                w.chrome.untuck();
+            }
+            w.chrome.refresh();
             if event == LoadEvent::Finished {
                 let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
                 if records_visit(w.private, &uri) {
@@ -332,27 +398,31 @@ impl BrowserWindow {
             }
         });
         let me = self.me.clone();
-        let v = Rc::downgrade(view);
-        web::on_messages(
-            web,
+        web::on_message(web, "safnetSignin", move |msg| {
+            // Private windows keep no sign-ins.
+            if let Some(w) = me.upgrade().filter(|w| !w.private)
+                && let Some(site) = privacy::signin_site(msg)
             {
-                let me = me.clone();
-                move |msg| {
-                    if let (Some(w), Some(site)) = (me.upgrade(), privacy::signin_site(msg))
-                        && let Err(e) = w.store.keep(&site, true)
-                    {
-                        eprintln!("safnet: keeping {site}: {e}");
-                    }
-                }
-            },
-            move |msg| {
-                let (Some(w), Some(v)) = (me.upgrade(), v.upgrade()) else {
-                    return;
-                };
-                v.resources.borrow_mut().extend(privacy::resources(msg));
-                w.count_blocked(id, &v);
-            },
-        );
+                w.set_kept(&site, true);
+            }
+        });
+        let me = self.me.clone();
+        let v = Rc::downgrade(view);
+        web::on_message(web, "safnetResources", move |msg| {
+            let (Some(w), Some(v)) = (me.upgrade(), v.upgrade()) else {
+                return;
+            };
+            v.resources.borrow_mut().extend(privacy::resources(msg));
+            w.count_blocked(id, &v);
+        });
+        let me = self.me.clone();
+        web::on_message(web, "safnetScroll", move |msg| {
+            if let Some(w) = me.upgrade()
+                && w.tabs.borrow().current().is_some_and(|t| t.id == id)
+            {
+                w.chrome.scrolled(msg == "down");
+            }
+        });
     }
 
     /// Recounts what the filter blocked on the tab's page (once the matcher exists).
@@ -360,6 +430,7 @@ impl BrowserWindow {
         if let Some(m) = self.app.matcher() {
             let page = self.tab_url(id);
             *view.blocked.borrow_mut() = blocked_hosts(&m, &page, &view.resources.borrow());
+            self.chrome.refresh();
             self.debug(&format!("blocked {:?}", view.blocked.borrow()));
         }
     }
@@ -384,6 +455,7 @@ impl BrowserWindow {
         if self.tabs.borrow().current().is_some_and(|t| t.id == id) {
             self.apply_cookie_policy();
         }
+        self.chrome.refresh();
         self.debug(&format!("uri {uri}"));
     }
 
@@ -393,7 +465,7 @@ impl BrowserWindow {
             return;
         };
         let url = view.web.uri().map(|u| u.to_string()).unwrap_or_default();
-        let want = !self.store.allowed().contains(&site_of_url(&url));
+        let want = !self.allowed_sites().contains(&site_of_url(&url));
         if want != view.filtered.get() || (want && replace) {
             web::set_filter(&view.web, want.then_some(&filter));
             view.filtered.set(want);
@@ -427,10 +499,11 @@ impl BrowserWindow {
             view.web.grab_focus();
         }
         self.apply_cookie_policy();
+        self.chrome.refresh();
         self.debug("show");
     }
 
-    fn close_tab(&self, id: TabId) {
+    pub fn close_tab(&self, id: TabId) {
         let closed = self.tabs.borrow_mut().close(id);
         if let Some(view) = self.views.borrow_mut().remove(&id) {
             self.stack.remove(&view.web);
@@ -455,23 +528,13 @@ impl BrowserWindow {
         }
     }
 
-    fn show_address(&self) {
-        let url = self.tabs.borrow().current().map(|t| t.url.clone());
-        let url = url
-            .filter(|u| !u.starts_with("safnet://"))
-            .unwrap_or_default();
-        self.address.set_text(&url);
-        self.address.set_visible(true);
-        self.address.grab_focus();
-    }
-
     pub fn act(&self, a: Action) {
         let current = self.tabs.borrow().current().map(|t| t.id);
         let view = self.current_view();
         match a {
             Action::NewTab => {
                 self.open_tab(NEW_TAB, false, None);
-                self.show_address();
+                self.chrome.edit();
             }
             Action::CloseTab => {
                 if let Some(id) = current {
@@ -485,7 +548,7 @@ impl BrowserWindow {
                     self.show_current();
                 }
             }
-            Action::FocusAddress => self.show_address(),
+            Action::FocusAddress => self.chrome.edit(),
             Action::NextTab | Action::PrevTab => {
                 self.tabs
                     .borrow_mut()
@@ -501,12 +564,13 @@ impl BrowserWindow {
             Action::Forward => view.iter().for_each(|v| v.web.go_forward()),
             Action::Bookmark => {
                 let tab = self.tabs.borrow().current().cloned();
-                // Web pages only, as for history.
+                // Web pages only, as for history; private windows bookmark too.
                 if let Some(tab) = tab.filter(|t| records_visit(false, &t.url))
-                    && let Err(e) = self.store.toggle_bookmark(&tab.url, &tab.title)
+                    && let Err(e) = self.app.store.toggle_bookmark(&tab.url, &tab.title)
                 {
                     eprintln!("safnet: bookmark: {e}");
                 }
+                self.chrome.refresh();
             }
             Action::PrivateWindow => self.app.open_window(true, &[]),
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
@@ -523,18 +587,12 @@ impl BrowserWindow {
                     self.window.fullscreen();
                 }
             }
-            // Task 8 puts its confirm panel in front of this.
-            Action::ForgetEverything => self.app.forget_everything(),
+            Action::ForgetEverything => self.chrome.confirm_forget(),
             Action::Escape => {
-                if WidgetExt::is_visible(&self.address) {
-                    self.address.set_visible(false);
-                    if let Some(v) = view {
-                        v.web.grab_focus();
-                    }
-                }
+                self.chrome.escape();
             }
-            // The find field and the beads are Task 8's bar.
-            Action::Find | Action::ToggleBeads => {}
+            Action::Find => self.chrome.find(),
+            Action::ToggleBeads => self.chrome.toggle_beads(),
         }
     }
 }

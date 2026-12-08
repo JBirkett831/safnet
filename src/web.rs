@@ -16,6 +16,7 @@ pub const FILTER_ID: &str = "safnet-lists";
 const WORLD: &str = "safnet";
 const SIGNIN_JS: &str = include_str!("../data/signin.js");
 const RESOURCES_JS: &str = include_str!("../data/resources.js");
+const SCROLL_JS: &str = include_str!("../data/scroll.js");
 
 pub struct Sessions {
     pub normal: NetworkSession,
@@ -98,6 +99,7 @@ pub fn new_view(
     for (source, frames) in [
         (SIGNIN_JS, UserContentInjectedFrames::AllFrames),
         (RESOURCES_JS, UserContentInjectedFrames::TopFrame),
+        (SCROLL_JS, UserContentInjectedFrames::TopFrame),
     ] {
         content.add_script(&UserScript::for_world(
             source,
@@ -108,7 +110,7 @@ pub fn new_view(
             &[],
         ));
     }
-    for name in ["safnetSignin", "safnetResources"] {
+    for name in ["safnetSignin", "safnetResources", "safnetScroll"] {
         content.register_script_message_handler(name, Some(WORLD));
     }
     let builder = WebView::builder()
@@ -121,19 +123,11 @@ pub fn new_view(
     }
 }
 
-/// Calls `signin` / `resources` with the JSON text each script posts.
-pub fn on_messages(
-    view: &WebView,
-    signin: impl Fn(&str) + 'static,
-    resources: impl Fn(&str) + 'static,
-) {
-    let Some(content) = view.user_content_manager() else {
-        return;
-    };
-    content.connect_script_message_received(Some("safnetSignin"), move |_, v| signin(&v.to_str()));
-    content.connect_script_message_received(Some("safnetResources"), move |_, v| {
-        resources(&v.to_str())
-    });
+/// Calls `f` with the text our script posts to the handler `name`.
+pub fn on_message(view: &WebView, name: &str, f: impl Fn(&str) + 'static) {
+    if let Some(content) = view.user_content_manager() {
+        content.connect_script_message_received(Some(name), move |_, v| f(&v.to_str()));
+    }
 }
 
 /// Puts the filter on (`Some`) or takes it off (`None`) a view.

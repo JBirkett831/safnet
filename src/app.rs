@@ -471,7 +471,7 @@ impl App {
     /// Sets both sessions' third-party cookie policy from the active window's current tab.
     pub fn update_cookie_policy(&self, active: &BrowserWindow) {
         let site = active.current_site();
-        let policies = session_policies(active.private, &site, &active.store.allowed());
+        let policies = session_policies(active.private, &site, &active.allowed_sites());
         web::set_third_party(&self.sessions.normal, policies[0]);
         web::set_third_party(&self.sessions.private, policies[1]);
     }
