@@ -1,5 +1,6 @@
 pub mod address;
 pub mod keys;
+pub mod outline;
 pub mod site;
 pub mod tabs;
 
