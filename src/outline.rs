@@ -148,8 +148,9 @@ pub fn layout(
         Circle { x, y, r: BEAD_R }
     };
 
-    // Bar: above the bead row, or in its place when beads are hidden; moved up
-    // until BAR_MIN_W fits, else on the centre line.
+    // Bar: above the bead row, moved up until BAR_MIN_W fits, else on the
+    // centre line. With beads hidden it keeps that width and drops to the
+    // lowest y where a bar that wide still fits.
     let bar_w = |bottom: f64| {
         [bottom - BAR_H, bottom]
             .iter()
@@ -160,16 +161,19 @@ pub fn layout(
             .fold(BAR_MAX_W, f64::min)
             .max(0.0)
     };
-    let start = if beads_shown {
-        row_y - (2.0 * BEAD_R + 10.0)
-    } else {
-        row_y + BEAD_R
-    };
-    let bottom = upward(start)
+    let shown_bottom = upward(row_y - (2.0 * BEAD_R + 10.0))
         .take_while(|&b| b - BAR_H >= cy)
         .find(|&b| bar_w(b) >= BAR_MIN_W)
         .unwrap_or(cy + BAR_H / 2.0);
-    let bw = bar_w(bottom);
+    let bw = bar_w(shown_bottom);
+    let bottom = if beads_shown {
+        shown_bottom
+    } else {
+        upward(cy + safe.b)
+            .take_while(|&b| b > shown_bottom)
+            .find(|&b| bar_w(b) >= bw)
+            .unwrap_or(shown_bottom)
+    };
 
     let drop = fin(tuck).clamp(0.0, 1.0) * (BAR_H + 3.0 * BEAD_R + MARGIN);
     let down = |c: Circle| Circle { y: c.y + drop, ..c };
@@ -268,12 +272,28 @@ mod tests {
 
     #[test]
     fn hidden_beads_lower_the_bar() {
-        let shown = layout(&OVAL, 1200.0, 800.0, 5, true, false, 0.0, 0.0);
-        let hidden = layout(&OVAL, 1200.0, 800.0, 5, false, false, 0.0, 0.0);
-        assert!(hidden.beads.is_empty());
-        assert!(hidden.bar.y > shown.bar.y);
-        assert!(bar_inside(&OVAL, &hidden, 1200.0, 800.0));
-        assert!(hidden.bar.w >= BAR_MIN_W);
+        for o in [OVAL, Outline::inscribed(1200.0, 800.0)] {
+            let shown = layout(&o, 1200.0, 800.0, 5, true, false, 0.0, 0.0);
+            let hidden = layout(&o, 1200.0, 800.0, 5, false, false, 0.0, 0.0);
+            assert!(hidden.beads.is_empty());
+            // Lower where there is room; on the circle the shown bar's width
+            // is already set by its bottom chord, so it can only stay put.
+            if o == OVAL {
+                assert!(
+                    hidden.bar.y > shown.bar.y,
+                    "{} vs {}",
+                    hidden.bar.y,
+                    shown.bar.y
+                );
+            } else {
+                assert!(hidden.bar.y >= shown.bar.y, "{o:?}");
+            }
+            assert!(
+                hidden.bar.w >= shown.bar.w,
+                "{o:?}: {hidden:?} vs {shown:?}"
+            );
+            assert!(bar_inside(&o, &hidden, 1200.0, 800.0), "{o:?}");
+        }
     }
 
     #[test]
