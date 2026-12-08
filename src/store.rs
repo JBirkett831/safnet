@@ -105,6 +105,15 @@ impl Store {
         out
     }
 
+    /// Sets the title of a URL already in history (titles often arrive after the load).
+    pub fn retitle(&self, url: &str, title: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE history SET title = ?2 WHERE url = ?1",
+            params![url, title],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_history(&self) -> anyhow::Result<()> {
         self.conn.execute("DELETE FROM history", [])?;
         Ok(())
@@ -268,6 +277,18 @@ mod tests {
         assert!(s.is_bookmarked("https://a/"));
         assert_eq!(s.suggest("a", 5).len(), 1);
         assert_eq!(s.pref("beads_hidden"), Some(u("1")));
+    }
+
+    #[test]
+    fn retitle_updates_only_visited() {
+        let s = Store::memory();
+        s.visit("https://a/", "").unwrap();
+        s.retitle("https://a/", "Late").unwrap();
+        s.retitle("https://never/", "X").unwrap();
+        assert_eq!(s.suggest("late", 5), vec![(u("https://a/"), u("Late"))]);
+        assert!(s.suggest("never", 5).is_empty());
+        s.visit("https://a/", "").unwrap();
+        assert_eq!(s.suggest("a", 5), vec![(u("https://a/"), u("Late"))]);
     }
 
     #[test]

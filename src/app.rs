@@ -1,0 +1,552 @@
+//! The application: WebKit sessions, windows, quit-time forgetting and list refresh.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use webkit6::{UserContentFilter, UserContentFilterStore, WebsiteData, WebsiteDataTypes};
+
+use crate::blocking::{self, Lists, Matcher};
+use crate::privacy::to_forget;
+use crate::store::Store;
+use crate::web::{FILTER_ID, Sessions};
+use crate::window::BrowserWindow;
+
+const APP_ID: &str = "org.safyre.SafNet";
+const LIST_URLS: [(&str, &str); 2] = [
+    ("easylist", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+];
+/// How long quitting waits for the website data cleanup.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub private: bool,
+    pub urls: Vec<String>,
+}
+
+/// `args` without the program name: `--private` and URLs/paths in order.
+pub fn parse_args(args: &[String]) -> Launch {
+    let mut launch = Launch {
+        private: false,
+        urls: Vec::new(),
+    };
+    let mut options = true;
+    for arg in args {
+        match arg.as_str() {
+            "--" if options => options = false,
+            "--private" if options => launch.private = true,
+            _ => launch.urls.push(arg.clone()),
+        }
+    }
+    launch
+}
+
+/// A stable fingerprint of the list text (FNV-1a 64), to know when to recompile.
+pub fn list_hash(lists: &[&str]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for (i, list) in lists.iter().enumerate() {
+        if i > 0 {
+            eat(0); // separator, so moving text between lists changes the hash
+        }
+        list.bytes().for_each(&mut eat);
+    }
+    format!("{h:016x}")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Runs SafNet (single instance: later launches open windows/tabs in the first one).
+pub fn run() {
+    let gtk_app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    let app: Rc<RefCell<Option<Rc<App>>>> = Rc::default();
+    let cell = app.clone();
+    gtk_app.connect_startup(move |gtk_app| {
+        let a = App::new(gtk_app);
+        a.start();
+        *cell.borrow_mut() = Some(a);
+    });
+    let cell = app.clone();
+    gtk_app.connect_command_line(move |_, cmd| {
+        let args: Vec<String> = cmd
+            .arguments()
+            .iter()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let mut launch = parse_args(&args);
+        for url in &mut launch.urls {
+            // An existing local path opens as a file; everything else is typed text.
+            if !url.contains("://") {
+                let file = cmd.create_file_for_arg(url.as_str());
+                if file.query_exists(gio::Cancellable::NONE) {
+                    *url = file.uri().to_string();
+                }
+            }
+        }
+        if let Some(a) = cell.borrow().as_ref() {
+            a.launch(launch);
+        }
+        glib::ExitCode::SUCCESS
+    });
+    let cell = app;
+    gtk_app.connect_shutdown(move |_| {
+        if let Some(a) = cell.borrow_mut().take() {
+            a.shutdown();
+        }
+    });
+    gtk_app.run();
+}
+
+pub struct App {
+    pub gtk: gtk::Application,
+    pub sessions: Sessions,
+    /// The normal (on-disk) store; private windows have their own in memory.
+    pub store: Rc<Store>,
+    lists: PathBuf,
+    filters: UserContentFilterStore,
+    filter: RefCell<Option<UserContentFilter>>,
+    compiling: Cell<bool>,
+    compile_again: Cell<bool>,
+    matcher: RefCell<Option<Rc<Matcher>>>,
+    matcher_started: Cell<bool>,
+    windows: RefCell<Vec<Rc<BrowserWindow>>>,
+    next_number: Cell<usize>,
+    /// Launches waiting for startup (stored filter, interrupted cleanup).
+    queued: RefCell<Option<Vec<Launch>>>,
+    cleaning: Cell<bool>,
+}
+
+impl App {
+    fn new(gtk_app: &gtk::Application) -> Rc<App> {
+        let data = glib::user_data_dir().join("safnet");
+        let cache = glib::user_cache_dir().join("safnet");
+        let store = Store::open(&data.join("safnet.sqlite")).unwrap_or_else(|e| {
+            eprintln!("safnet: can't open the store ({e}); nothing will be saved");
+            Store::memory()
+        });
+        let filters = cache.join("filters");
+        Rc::new(App {
+            gtk: gtk_app.clone(),
+            sessions: Sessions::new(&data, &cache),
+            store: Rc::new(store),
+            lists: data.join("lists"),
+            filters: UserContentFilterStore::new(&filters.to_string_lossy()),
+            filter: RefCell::new(None),
+            compiling: Cell::new(false),
+            compile_again: Cell::new(false),
+            matcher: RefCell::new(None),
+            matcher_started: Cell::new(false),
+            windows: RefCell::new(Vec::new()),
+            next_number: Cell::new(0),
+            queued: RefCell::new(Some(Vec::new())),
+            cleaning: Cell::new(false),
+        })
+    }
+
+    /// Loads the stored filter and finishes an interrupted cleanup before any window opens.
+    fn start(self: &Rc<Self>) {
+        let hold = self.gtk.hold();
+        let jobs = Rc::new(Cell::new(2));
+        let done = {
+            let app = self.clone();
+            let hold = RefCell::new(Some(hold));
+            Rc::new(move || {
+                jobs.set(jobs.get() - 1);
+                if jobs.get() == 0 {
+                    app.ready();
+                    hold.borrow_mut().take();
+                }
+            })
+        };
+        let (app, filter_done) = (self.clone(), done.clone());
+        self.filters
+            .load(FILTER_ID, gio::Cancellable::NONE, move |r| {
+                if let Ok(f) = r {
+                    *app.filter.borrow_mut() = Some(f);
+                }
+                filter_done();
+            });
+        if self.store.pref("cleanup_pending").as_deref() == Some("1") {
+            self.cleanup(move || done());
+        } else {
+            done();
+        }
+    }
+
+    fn ready(self: &Rc<Self>) {
+        let queued = self.queued.borrow_mut().take().unwrap_or_default();
+        for launch in queued {
+            self.launch(launch);
+        }
+        self.refresh_filter();
+        let last = self
+            .store
+            .pref("lists_fetched")
+            .and_then(|s| s.parse().ok());
+        if (Lists {
+            dir: self.lists.clone(),
+        })
+        .due(last, now_secs())
+        {
+            self.fetch_lists();
+        }
+    }
+
+    fn launch(self: &Rc<Self>, launch: Launch) {
+        if let Some(queue) = self.queued.borrow_mut().as_mut() {
+            queue.push(launch);
+            return;
+        }
+        // URLs for a running browser become tabs in its active normal window.
+        let target = self.gtk.active_window().and_then(|active| {
+            let windows = self.windows.borrow();
+            windows
+                .iter()
+                .find(|w| w.window.upcast_ref::<gtk::Window>() == &active)
+                .cloned()
+        });
+        match target {
+            Some(w) if !launch.private && !w.private && !launch.urls.is_empty() => {
+                for url in &launch.urls {
+                    w.open(url);
+                }
+                w.window.present();
+            }
+            _ => self.open_window(launch.private, &launch.urls),
+        }
+    }
+
+    pub fn open_window(self: &Rc<Self>, private: bool, urls: &[String]) {
+        if !private {
+            // Data may now be written: if we're killed, the next start cleans up.
+            self.set_pref("cleanup_pending", "1");
+        }
+        let number = self.next_number.get();
+        self.next_number.set(number + 1);
+        let w = BrowserWindow::new(self, private, number, urls);
+        w.window.present();
+        self.windows.borrow_mut().push(w);
+    }
+
+    pub fn window_closed(self: &Rc<Self>, number: usize) {
+        let was_normal = {
+            let mut windows = self.windows.borrow_mut();
+            let i = windows.iter().position(|w| w.number == number);
+            i.is_some_and(|i| !windows.remove(i).private)
+        };
+        if was_normal && !self.windows.borrow().iter().any(|w| !w.private) {
+            // Keep running until the cleanup is done (or times out).
+            let hold = Rc::new(RefCell::new(Some(self.gtk.hold())));
+            let h = hold.clone();
+            glib::timeout_add_local_once(CLEANUP_TIMEOUT, move || {
+                h.borrow_mut().take();
+            });
+            self.cleanup(move || {
+                hold.borrow_mut().take();
+            });
+        }
+    }
+
+    fn set_pref(&self, key: &str, value: &str) {
+        if let Err(e) = self.store.set_pref(key, value) {
+            eprintln!("safnet: saving {key}: {e}");
+        }
+    }
+
+    /// The compiled content filter, once loaded or compiled.
+    pub fn filter(&self) -> Option<UserContentFilter> {
+        self.filter.borrow().clone()
+    }
+
+    /// The matcher for counting blocked resources; built on a worker thread on first use.
+    pub fn matcher(self: &Rc<Self>) -> Option<Rc<Matcher>> {
+        if let Some(m) = self.matcher.borrow().as_ref() {
+            return Some(m.clone());
+        }
+        if !self.matcher_started.replace(true) {
+            let app = self.clone();
+            let dir = self.lists.clone();
+            glib::spawn_future_local(async move {
+                let built = gio::spawn_blocking(move || {
+                    let lists = Lists { dir }.current();
+                    Matcher::new(&lists.iter().map(String::as_str).collect::<Vec<_>>())
+                })
+                .await;
+                if let Ok(m) = built {
+                    *app.matcher.borrow_mut() = Some(Rc::new(m));
+                    for w in app.windows.borrow().iter() {
+                        w.recount();
+                    }
+                }
+            });
+        }
+        None
+    }
+
+    /// Recompiles the WebKit filter when the list text changed (or none is stored).
+    fn refresh_filter(self: &Rc<Self>) {
+        if self.compiling.replace(true) {
+            self.compile_again.set(true);
+            return;
+        }
+        let app = self.clone();
+        let dir = self.lists.clone();
+        let old = self.store.pref("filter_hash");
+        let have = self.filter.borrow().is_some();
+        glib::spawn_future_local(async move {
+            let job = gio::spawn_blocking(move || {
+                let lists = Lists { dir }.current();
+                let mut refs: Vec<&str> = lists.iter().map(String::as_str).collect();
+                refs.push(blocking::PING_RULE);
+                let hash = list_hash(&refs);
+                refs.pop();
+                if have && old.as_deref() == Some(hash.as_str()) {
+                    return None;
+                }
+                let json = blocking::to_webkit_json(&refs)
+                    .and_then(|json| blocking::with_ping_block(&json));
+                Some(json.map(|json| (hash, json)))
+            });
+            match job.await {
+                Ok(Some(Ok((hash, json)))) => app.save_filter(hash, json),
+                Ok(Some(Err(e))) => {
+                    eprintln!("safnet: converting the lists: {e}");
+                    app.compiled();
+                }
+                _ => app.compiled(),
+            }
+        });
+    }
+
+    fn save_filter(self: &Rc<Self>, hash: String, json: String) {
+        let app = self.clone();
+        let bytes = glib::Bytes::from_owned(json.into_bytes());
+        self.filters
+            .save(FILTER_ID, &bytes, gio::Cancellable::NONE, move |r| {
+                match r {
+                    Ok(f) => {
+                        *app.filter.borrow_mut() = Some(f);
+                        app.set_pref("filter_hash", &hash);
+                        for w in app.windows.borrow().iter() {
+                            w.filter_changed();
+                        }
+                    }
+                    Err(e) => eprintln!("safnet: compiling the filter: {e}"),
+                }
+                app.compiled();
+            });
+    }
+
+    fn compiled(self: &Rc<Self>) {
+        self.compiling.set(false);
+        if self.compile_again.replace(false) {
+            self.refresh_filter();
+        }
+    }
+
+    /// Weekly: download both lists, keep valid ones, recompile.
+    fn fetch_lists(self: &Rc<Self>) {
+        let app = self.clone();
+        let dir = self.lists.clone();
+        glib::spawn_future_local(async move {
+            let fetched = gio::spawn_blocking(move || {
+                let lists = Lists { dir };
+                LIST_URLS.iter().all(|(name, url)| {
+                    match blocking::fetch(url).and_then(|body| lists.accept_download(name, &body)) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("safnet: refreshing {name}: {e}");
+                            false
+                        }
+                    }
+                })
+            })
+            .await;
+            if matches!(fetched, Ok(true)) {
+                app.set_pref("lists_fetched", &now_secs().to_string());
+                // A matcher built from the old lists is rebuilt on next use.
+                app.matcher.borrow_mut().take();
+                app.matcher_started.set(false);
+                app.refresh_filter();
+            }
+        });
+    }
+
+    /// Removes website data of every site that isn't kept, then calls `done`.
+    fn cleanup(self: &Rc<Self>, done: impl FnOnce() + 'static) {
+        let Some(manager) = self.sessions.normal.website_data_manager() else {
+            done();
+            return;
+        };
+        self.set_pref("cleanup_pending", "1");
+        self.cleaning.set(true);
+        let app = self.clone();
+        let finish = move |ok: bool| {
+            // Still pending if it failed or a normal window opened meanwhile.
+            if ok && !app.windows.borrow().iter().any(|w| !w.private) {
+                app.set_pref("cleanup_pending", "0");
+            }
+            app.cleaning.set(false);
+            if std::env::var_os("SAFNET_DEBUG").is_some() {
+                eprintln!("safnet: cleanup done (ok={ok})");
+            }
+            done();
+        };
+        let kept = self.store.kept();
+        let m = manager.clone();
+        manager.fetch(WebsiteDataTypes::ALL, gio::Cancellable::NONE, move |r| {
+            let all = match r {
+                Ok(all) => all,
+                Err(e) => {
+                    eprintln!("safnet: listing website data: {e}");
+                    return finish(false);
+                }
+            };
+            let doomed = forgettable(&all, &kept);
+            if std::env::var_os("SAFNET_DEBUG").is_some() {
+                let names: Vec<_> = doomed.iter().filter_map(|d| d.name()).collect();
+                eprintln!("safnet: cleanup forgets {names:?} of {} sites", all.len());
+            }
+            if doomed.is_empty() {
+                return finish(true);
+            }
+            let refs: Vec<&WebsiteData> = doomed.iter().collect();
+            // WebKit wants a Send callback; it runs on this (main) thread anyway.
+            let finish = glib::thread_guard::ThreadGuard::new(finish);
+            m.remove(
+                WebsiteDataTypes::ALL,
+                &refs,
+                gio::Cancellable::NONE,
+                move |r| {
+                    if let Err(e) = &r {
+                        eprintln!("safnet: forgetting website data: {e}");
+                    }
+                    (finish.into_inner())(r.is_ok());
+                },
+            );
+        });
+    }
+
+    /// Clears history and all website data, kept sites included.
+    pub fn forget_everything(&self) {
+        if let Err(e) = self.store.clear_history() {
+            eprintln!("safnet: clearing history: {e}");
+        }
+        for session in [&self.sessions.normal, &self.sessions.private] {
+            if let Some(manager) = session.website_data_manager() {
+                manager.clear(
+                    WebsiteDataTypes::ALL,
+                    glib::TimeSpan::from_seconds(0),
+                    gio::Cancellable::NONE,
+                    |r| {
+                        if let Err(e) = r {
+                            eprintln!("safnet: forgetting everything: {e}");
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// After the main loop: finish (or run) the cleanup, waiting at most CLEANUP_TIMEOUT.
+    fn shutdown(self: &Rc<Self>) {
+        let pending = self.store.pref("cleanup_pending").as_deref() == Some("1");
+        if !self.cleaning.get() && pending {
+            self.windows.borrow_mut().clear();
+            self.cleanup(|| {});
+        }
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        let context = glib::MainContext::default();
+        // Wakes the loop below so it notices the deadline.
+        glib::timeout_add_local_once(CLEANUP_TIMEOUT, || {});
+        while self.cleaning.get() && Instant::now() < deadline {
+            context.iteration(true);
+        }
+    }
+}
+
+/// The website data entries whose site isn't kept.
+fn forgettable(all: &[WebsiteData], kept: &HashSet<String>) -> Vec<WebsiteData> {
+    let names: Vec<String> = all
+        .iter()
+        .filter_map(|d| d.name().map(|n| n.to_string()))
+        .collect();
+    let forget: HashSet<String> = to_forget(&names, kept).into_iter().collect();
+    all.iter()
+        .filter(|d| d.name().is_some_and(|n| forget.contains(n.as_str())))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn args_private_and_urls() {
+        assert_eq!(
+            parse_args(&s(&["--private", "a.org", "https://b.org"])),
+            Launch {
+                private: true,
+                urls: s(&["a.org", "https://b.org"])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["https://b.org"])),
+            Launch {
+                private: false,
+                urls: s(&["https://b.org"])
+            }
+        );
+        assert_eq!(
+            parse_args(&[]),
+            Launch {
+                private: false,
+                urls: vec![]
+            }
+        );
+        // after "--" everything is a URL or path
+        assert_eq!(
+            parse_args(&s(&["--", "--private"])),
+            Launch {
+                private: false,
+                urls: s(&["--private"])
+            }
+        );
+    }
+
+    #[test]
+    fn list_hash_changes_with_text() {
+        let a = list_hash(&["one", "two"]);
+        assert_eq!(a, list_hash(&["one", "two"]));
+        assert_ne!(a, list_hash(&["one", "twO"]));
+        // list boundaries count
+        assert_ne!(a, list_hash(&["onet", "wo"]));
+        assert_eq!(list_hash(&[]), "cbf29ce484222325");
+    }
+}

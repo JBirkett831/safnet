@@ -17,6 +17,20 @@ pub enum Search {
 }
 
 impl Search {
+    /// From the `search` pref ("ddg" | "startpage" | "brave" | "custom:<url with %s>");
+    /// anything else is DuckDuckGo.
+    pub fn from_pref(pref: Option<&str>) -> Search {
+        match pref {
+            Some("startpage") => Search::Startpage,
+            Some("brave") => Search::Brave,
+            Some(p) => match p.strip_prefix("custom:") {
+                Some(url) if url.contains("%s") => Search::Custom(url.to_string()),
+                _ => Search::DuckDuckGo,
+            },
+            None => Search::DuckDuckGo,
+        }
+    }
+
     pub fn url_for(&self, query: &str) -> String {
         let q = utf8_percent_encode(query, QUERY).to_string();
         match self {
@@ -89,6 +103,25 @@ mod tests {
             "https://example.com/a%20b"
         );
         assert_eq!(resolve("example.com:8443", &s), "https://example.com:8443");
+    }
+
+    #[test]
+    fn search_from_pref() {
+        let url = |p: Option<&str>| Search::from_pref(p).url_for("q");
+        assert_eq!(url(None), "https://duckduckgo.com/?q=q");
+        assert_eq!(url(Some("ddg")), "https://duckduckgo.com/?q=q");
+        assert_eq!(url(Some("brave")), "https://search.brave.com/search?q=q");
+        assert_eq!(
+            url(Some("startpage")),
+            "https://www.startpage.com/sp/search?query=q"
+        );
+        assert_eq!(url(Some("custom:https://x.y/?s=%s")), "https://x.y/?s=q");
+        // a custom URL without %s can't search: fall back
+        assert_eq!(
+            url(Some("custom:https://x.y/")),
+            "https://duckduckgo.com/?q=q"
+        );
+        assert_eq!(url(Some("bing")), "https://duckduckgo.com/?q=q");
     }
 
     #[test]

@@ -56,6 +56,17 @@ pub fn to_webkit_json_capped(lists: &[&str], cap: usize) -> anyhow::Result<Strin
     Ok(serde_json::to_string(&blocking)?)
 }
 
+/// Blocks hyperlink-auditing pings (and beacons, which WebKit types the same way).
+pub const PING_RULE: &str =
+    r#"{"trigger":{"url-filter":".*","resource-type":["ping"]},"action":{"type":"block"}}"#;
+
+/// Appends [`PING_RULE`] last, so no list exception can undo it.
+pub fn with_ping_block(json: &str) -> anyhow::Result<String> {
+    let mut rules: Vec<serde_json::Value> = serde_json::from_str(json)?;
+    rules.push(serde_json::from_str(PING_RULE)?);
+    Ok(serde_json::to_string(&rules)?)
+}
+
 /// Decides whether a resource load would be blocked.
 pub struct Matcher(Engine);
 
@@ -181,6 +192,23 @@ mod tests {
             s.push_str(&format!("||{marker}{i}.example^\n"));
         }
         s
+    }
+
+    #[test]
+    fn ping_rule_goes_last() {
+        let json = to_webkit_json(&["||ads.example^\n@@||ads.example^$document\n"]).unwrap();
+        let rules: serde_json::Value =
+            serde_json::from_str(&with_ping_block(&json).unwrap()).unwrap();
+        let rules = rules.as_array().unwrap();
+        assert!(rules.len() >= 2);
+        let last = rules.last().unwrap();
+        assert_eq!(last["trigger"]["resource-type"][0], "ping");
+        assert_eq!(last["action"]["type"], "block");
+        let alone: serde_json::Value =
+            serde_json::from_str(&with_ping_block("[]").unwrap()).unwrap();
+        let ping: serde_json::Value = serde_json::from_str(PING_RULE).unwrap();
+        assert_eq!(alone, serde_json::json!([ping]));
+        assert!(with_ping_block("nonsense").is_err());
     }
 
     #[test]
