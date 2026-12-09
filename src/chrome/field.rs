@@ -245,7 +245,7 @@ impl Chrome {
                 };
                 (t, Badge::None)
             }),
-            _ => match badge(&st.info.url, st.info.blocked) {
+            _ => match badge(st.info.blocked) {
                 Badge::None => None,
                 Badge::Count(n) => Some((n.to_string(), Badge::Count(n))),
                 Badge::Quiet => Some((String::new(), Badge::Quiet)),

@@ -301,17 +301,17 @@ pub enum Badge {
     None,
     /// Green dot and the number blocked.
     Count(usize),
-    /// Grey dot: a web page with nothing blocked (opens the same panel).
+    /// Grey dot: nothing blocked on this page (opens the same panel).
     Quiet,
 }
 
-pub fn badge(url: &str, blocked: usize) -> Badge {
+/// The dot by the bar: on every page, since its panel also has Search
+/// engine… and Blocked sites….
+pub fn badge(blocked: usize) -> Badge {
     if blocked > 0 {
         Badge::Count(blocked)
-    } else if url.starts_with("https://") || url.starts_with("http://") {
-        Badge::Quiet
     } else {
-        Badge::None
+        Badge::Quiet
     }
 }
 
@@ -619,12 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn badge_for_web_pages() {
-        assert_eq!(badge("https://a.org", 12), Badge::Count(12));
-        assert_eq!(badge("http://a.org", 0), Badge::Quiet);
-        assert_eq!(badge("safnet://newtab", 0), Badge::None);
-        assert_eq!(badge("file:///x.html", 3), Badge::Count(3));
-        assert_eq!(badge("file:///x.html", 0), Badge::None);
+    fn badge_on_every_page() {
+        assert_eq!(badge(12), Badge::Count(12));
+        // The dot's panel has Search engine… and Blocked sites…, so it shows
+        // on every page (new tab, search, file), not only web pages.
+        assert_eq!(badge(0), Badge::Quiet);
     }
 
     #[test]
