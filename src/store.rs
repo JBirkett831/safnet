@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS history(url TEXT PRIMARY KEY, title TEXT NOT NULL, visits INTEGER NOT NULL, last INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bookmarks(url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS sites(site TEXT PRIMARY KEY, kept INTEGER NOT NULL DEFAULT 0, allowed INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sites(site TEXT PRIMARY KEY, kept INTEGER NOT NULL DEFAULT 0, allowed INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, mic INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -61,6 +61,13 @@ impl Store {
             .exists([])?;
         if !has_blocked {
             conn.execute_batch("ALTER TABLE sites ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // ... and before microphone choices, this one.
+        let has_mic = conn
+            .prepare("SELECT 1 FROM pragma_table_info('sites') WHERE name = 'mic'")?
+            .exists([])?;
+        if !has_mic {
+            conn.execute_batch("ALTER TABLE sites ADD COLUMN mic INTEGER NOT NULL DEFAULT 0;")?;
         }
         Ok(Store { conn })
     }
@@ -123,12 +130,12 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets history and every site's kept/allowed mark (bookmarks, prefs and
+    /// Forgets history and every site's kept/allowed/microphone mark (bookmarks, prefs and
     /// blocked sites stay), then compacts the file so nothing lingers in free pages.
     pub fn forget_everything(&self) -> anyhow::Result<()> {
         self.conn.execute_batch(
             "DELETE FROM history; DELETE FROM sites WHERE blocked = 0;
-                 UPDATE sites SET kept = 0, allowed = 0; VACUUM;",
+                 UPDATE sites SET kept = 0, allowed = 0, mic = 0; VACUUM;",
         )?;
         Ok(())
     }
@@ -199,6 +206,20 @@ impl Store {
 
     pub fn blocked(&self) -> HashSet<String> {
         self.set_of("SELECT site FROM sites WHERE blocked = 1")
+    }
+
+    /// Lets `site` use the microphone (or no longer).
+    pub fn allow_mic(&self, site: &str, on: bool) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO sites(site, mic) VALUES(?1, ?2)
+             ON CONFLICT(site) DO UPDATE SET mic = ?2",
+            params![site, on],
+        )?;
+        Ok(())
+    }
+
+    pub fn mic_allowed(&self) -> HashSet<String> {
+        self.set_of("SELECT site FROM sites WHERE mic = 1")
     }
 
     pub fn pref(&self, key: &str) -> Option<String> {
@@ -307,6 +328,45 @@ mod tests {
         s.block("x.com", true).unwrap();
         assert_eq!(s.blocked(), ["x.com"].map(u).into_iter().collect());
         assert_eq!(s.kept(), ["old.com"].map(u).into_iter().collect());
+        drop(s);
+        assert!(Store::open(&path).is_ok(), "reopening a migrated database");
+    }
+
+    #[test]
+    fn mic_round_trip() {
+        let s = Store::memory();
+        s.allow_mic("a.org", true).unwrap();
+        assert_eq!(s.mic_allowed(), ["a.org"].map(u).into_iter().collect());
+        s.allow_mic("a.org", false).unwrap();
+        assert!(s.mic_allowed().is_empty());
+    }
+
+    #[test]
+    fn forget_clears_mic() {
+        let s = Store::memory();
+        s.allow_mic("a.org", true).unwrap();
+        s.block("b.org", true).unwrap();
+        s.forget_everything().unwrap();
+        assert!(s.mic_allowed().is_empty());
+        assert_eq!(s.blocked(), ["b.org"].map(u).into_iter().collect());
+    }
+
+    #[test]
+    fn old_database_gains_mic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE sites(site TEXT PRIMARY KEY, kept INTEGER NOT NULL DEFAULT 0, allowed INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO sites(site, kept, blocked) VALUES('old.com', 1, 0), ('bad.com', 0, 1);",
+        )
+        .unwrap();
+        drop(old);
+        let s = Store::open(&path).unwrap();
+        s.allow_mic("x.com", true).unwrap();
+        assert_eq!(s.mic_allowed(), ["x.com"].map(u).into_iter().collect());
+        assert_eq!(s.kept(), ["old.com"].map(u).into_iter().collect());
+        assert_eq!(s.blocked(), ["bad.com"].map(u).into_iter().collect());
         drop(s);
         assert!(Store::open(&path).is_ok(), "reopening a migrated database");
     }
