@@ -398,13 +398,21 @@ impl BrowserWindow {
             eprintln!("safnet: microphone for {site}: {e}");
             return;
         }
-        if on {
-            for view in self.views.borrow().values() {
-                let asked = view.mic_asked.borrow().as_deref() == Some(site);
-                if asked {
-                    view.mic_asked.borrow_mut().take();
-                    view.web.reload();
-                }
+        self.app.mic_changed(site, on);
+    }
+
+    /// `site` may (or may no longer) use the microphone: tabs that asked reload
+    /// to ask again; on a stop, every tab on it reloads, which ends any capture
+    /// (WebKit would otherwise keep the stream, and its grant, until then).
+    pub fn mic_changed(&self, site: &str, on: bool) {
+        for view in self.views.borrow().values() {
+            let asked = view.mic_asked.borrow().as_deref() == Some(site);
+            let here = site_of_url(&view.committed.borrow()) == site;
+            if asked {
+                view.mic_asked.borrow_mut().take();
+            }
+            if (on && asked) || (!on && here) {
+                view.web.reload();
             }
         }
         self.chrome.refresh();
@@ -658,14 +666,19 @@ impl BrowserWindow {
         });
         let me = self.me.clone();
         let v = Rc::downgrade(view);
-        web.connect_permission_request(move |web, request| {
+        web.connect_permission_request(move |_, request| {
             let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
-                // Location, notifications and the rest: no.
+                // Other kinds keep WebKit's own answer (pointer lock yes, the
+                // rest no).
+                return false;
+            };
+            let Some(v) = v.upgrade() else {
                 request.deny();
                 return true;
             };
-            let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
-            let site = site_of_url(&uri);
+            // The page that is showing: the view's address already moves to a
+            // navigation's target before it commits (or never does).
+            let site = site_of_url(&v.committed.borrow());
             // Private windows go by the main store's choices too.
             let allowed = me
                 .upgrade()
@@ -676,9 +689,9 @@ impl BrowserWindow {
             } else {
                 request.deny();
                 // Private windows can't allow it, so they don't hint either.
-                if audio
+                if web::mic_hint(audio, allowed)
                     && !site.is_empty()
-                    && let (Some(w), Some(v)) = (me.upgrade(), v.upgrade())
+                    && let Some(w) = me.upgrade()
                     && !w.private
                 {
                     *v.mic_asked.borrow_mut() = Some(site);

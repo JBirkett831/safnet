@@ -561,6 +561,13 @@ impl App {
         self.refresh_filter();
     }
 
+    /// Every window hears that `site` may (or may no longer) use the microphone.
+    pub fn mic_changed(&self, site: &str, on: bool) {
+        for w in self.windows.borrow().iter() {
+            w.mic_changed(site, on);
+        }
+    }
+
     /// Recompiles the WebKit filter when the list text or the blocked sites changed
     /// (or none is stored), and the blocked sites' own filter.
     fn refresh_filter(self: &Rc<Self>) {

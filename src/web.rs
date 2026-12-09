@@ -202,6 +202,13 @@ pub fn user_media_decision(audio: bool, video: bool, site_allowed: bool) -> bool
     audio && !video && site_allowed
 }
 
+/// Whether a refused request earns the dot's "asked for the microphone" hint:
+/// only when it wanted the microphone and the site isn't allowed (an allowed
+/// site refused for asking for the camera too can't be helped by Allow).
+pub fn mic_hint(audio: bool, site_allowed: bool) -> bool {
+    audio && !site_allowed
+}
+
 fn settings() -> Settings {
     let s = Settings::new();
     // DNS prefetching is always off in WebKitGTK 2.54 and its setter, like the
@@ -563,6 +570,15 @@ mod tests {
         assert!(!user_media_decision(true, true, true));
         assert!(!user_media_decision(false, true, true));
         assert!(!user_media_decision(true, false, false));
+    }
+
+    #[test]
+    fn only_a_refused_unallowed_microphone_is_hinted() {
+        // Not allowed yet: the dot can offer Allow.
+        assert!(mic_hint(true, false));
+        // Allowed, refused for asking for the camera too: Allow wouldn't help.
+        assert!(!mic_hint(true, true));
+        assert!(!mic_hint(false, false));
     }
 
     #[test]
