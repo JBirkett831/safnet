@@ -6,7 +6,7 @@ const CSS: &str = include_str!("../data/newtab.css");
 const EMPTY: &str = "Bookmarks you save with ☆ show up here.";
 
 /// Text safe inside HTML elements and quoted attributes.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

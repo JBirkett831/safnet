@@ -1,5 +1,6 @@
 pub mod address;
 pub mod app;
+pub mod blocked_page;
 pub mod blocking;
 pub mod chrome;
 pub mod downloads;

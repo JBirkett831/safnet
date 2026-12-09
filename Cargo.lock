@@ -1185,6 +1185,7 @@ dependencies = [
  "gtk4",
  "percent-encoding",
  "psl",
+ "regex",
  "rusqlite",
  "rustls",
  "serde_json",

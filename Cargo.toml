@@ -22,3 +22,4 @@ unsafe_code = "deny"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+regex = "1"

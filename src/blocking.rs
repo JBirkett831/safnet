@@ -1,6 +1,6 @@
 //! Ad and tracker blocking from EasyList and EasyPrivacy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use anyhow::{Context, anyhow, bail};
 
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::site::host_of;
+use crate::site::{host_of, site_of};
 
 /// The bundled EasyList, used until a valid download replaces it.
 pub const EASYLIST: &str = include_str!("../data/lists/easylist.txt");
@@ -62,11 +62,55 @@ pub const PING_RULE: &str =
 
 /// The WebKit filter: the lists' rules plus [`PING_RULE`], within WebKit's rule limit.
 pub fn webkit_filter(lists: &[&str]) -> anyhow::Result<String> {
-    webkit_filter_capped(lists, WEBKIT_MAX_RULES)
+    webkit_filter_with(lists, &[])
 }
 
-fn webkit_filter_capped(lists: &[&str], cap: usize) -> anyhow::Result<String> {
-    with_ping_block(&to_webkit_json_capped(lists, cap.saturating_sub(1))?)
+/// Like [`webkit_filter`], plus one block rule per `blocked` site (sorted, deduped) after
+/// everything else. The lists give up rules first, so the site blocks always fit.
+pub fn webkit_filter_with(lists: &[&str], blocked: &[String]) -> anyhow::Result<String> {
+    webkit_filter_with_capped(lists, blocked, WEBKIT_MAX_RULES)
+}
+
+fn webkit_filter_with_capped(
+    lists: &[&str],
+    blocked: &[String],
+    cap: usize,
+) -> anyhow::Result<String> {
+    let sites: BTreeSet<&str> = blocked.iter().map(String::as_str).collect();
+    let room = cap.saturating_sub(1 + sites.len());
+    let mut rules: Vec<serde_json::Value> =
+        serde_json::from_str(&to_webkit_json_capped(lists, room)?)?;
+    rules.push(serde_json::from_str(PING_RULE)?);
+    rules.extend(sites.into_iter().map(site_block_rule));
+    Ok(serde_json::to_string(&rules)?)
+}
+
+/// A rule blocking every load from `site` and its subdomains, whatever the resource type.
+pub fn site_block_rule(site: &str) -> serde_json::Value {
+    let mut escaped = String::new();
+    for c in site.chars() {
+        if "\\.+*?()[]{}|^$".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    serde_json::json!({
+        "trigger": {"url-filter": format!("^[a-z][a-z0-9+.-]*://([^/:@]*\\.)?{escaped}([:/?#]|$)")},
+        "action": {"type": "block"},
+    })
+}
+
+/// The blocked site `uri` belongs to, if it is a web (http/https/ws/wss) address.
+pub fn blocked_target(uri: &str, blocked: &HashSet<String>) -> Option<String> {
+    let (scheme, _) = uri.split_once("://")?;
+    if !["http", "https", "ws", "wss"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return None;
+    }
+    let site = site_of(&host_of(uri)?);
+    blocked.contains(&site).then_some(site)
 }
 
 /// Appends [`PING_RULE`] last, so no list exception can undo it.
@@ -233,6 +277,78 @@ pub fn fetch(url: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
+    fn rule_regex(site: &str) -> regex::Regex {
+        let rule = site_block_rule(site);
+        regex::Regex::new(rule["trigger"]["url-filter"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn block_rule_matches_site_and_subdomains() {
+        let re = rule_regex("example.com");
+        for yes in [
+            "https://example.com/",
+            "http://cdn.example.com:8080/x",
+            "wss://a.b.example.com",
+        ] {
+            assert!(re.is_match(yes), "{yes}");
+        }
+        for no in [
+            "https://notexample.com/",
+            "https://example.com.evil.net/",
+            "https://evil.net/?u=example.com",
+            "https://exampleXcom/",
+        ] {
+            assert!(!re.is_match(no), "{no}");
+        }
+    }
+
+    fn rules(json: &str) -> Vec<serde_json::Value> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn block_rules_come_last() {
+        let list = valid_list("a");
+        let sites = ["b.com", "a.com", "a.com"].map(String::from);
+        let got = rules(&webkit_filter_with(&[&list], &sites).unwrap());
+        let n = got.len();
+        assert_eq!(
+            got[n - 3],
+            serde_json::from_str::<serde_json::Value>(PING_RULE).unwrap()
+        );
+        assert_eq!(got[n - 2], site_block_rule("a.com"));
+        assert_eq!(got[n - 1], site_block_rule("b.com"));
+    }
+
+    #[test]
+    fn many_blocks_fit_the_cap() {
+        let list = valid_list("c");
+        let sites: Vec<String> = (0..500).map(|i| format!("s{i}.com")).collect();
+        let got = rules(&webkit_filter_with_capped(&[&list], &sites, 600).unwrap());
+        assert_eq!(got.len(), 600);
+        let tail: Vec<_> = got[got.len() - 500..].to_vec();
+        for s in &sites {
+            assert!(tail.contains(&site_block_rule(s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn blocked_target_decides() {
+        let set: HashSet<String> = ["example.com".to_string()].into();
+        assert_eq!(
+            blocked_target("https://x.example.com/a", &set).as_deref(),
+            Some("example.com")
+        );
+        for no in [
+            "about:blank",
+            "safnet://newtab",
+            "https://ok.org",
+            "ftp://example.com/",
+        ] {
+            assert_eq!(blocked_target(no, &set), None, "{no}");
+        }
+    }
+
     fn valid_list(marker: &str) -> String {
         let mut s = String::from("[Adblock Plus 2.0]\n");
         for i in 0..1000 {
@@ -362,7 +478,7 @@ mod tests {
     fn ping_rule_fits_under_the_cap() {
         let list = "||a.example^\n||b.example^\n||c.example^\n||d.example^\n";
         let rules: Vec<serde_json::Value> =
-            serde_json::from_str(&webkit_filter_capped(&[list], 3).unwrap()).unwrap();
+            serde_json::from_str(&webkit_filter_with_capped(&[list], &[], 3).unwrap()).unwrap();
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[2]["trigger"]["resource-type"][0], "ping");
     }
