@@ -7,10 +7,10 @@ use gtk::{gdk, gio, glib};
 
 use webkit6::prelude::*;
 use webkit6::{
-    CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision, NetworkSession,
-    PolicyDecision, PolicyDecisionType, ResponsePolicyDecision, Settings, UserContentFilter,
-    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
-    WebView,
+    CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision, NavigationType,
+    NetworkSession, PolicyDecision, PolicyDecisionType, ResponsePolicyDecision, Settings,
+    UserContentFilter, UserContentInjectedFrames, UserContentManager, UserScript,
+    UserScriptInjectionTime, WebContext, WebView,
 };
 
 use crate::blocked_page;
@@ -147,10 +147,17 @@ pub enum Stop {
     Show,
 }
 
+/// Whether a navigation to `uri` is surely the page's own, not a frame's: back,
+/// forward and reload move only the page (and a page-cache restore makes no
+/// request the filter could stop); a view already showing `uri` (`view_uri`)
+/// is loading a typed address or following the page's own redirect.
+pub fn page_navigation(view_uri: Option<&str>, uri: &str, kind: NavigationType) -> bool {
+    matches!(kind, NavigationType::BackForward | NavigationType::Reload) || view_uri == Some(uri)
+}
+
 /// WebKit doesn't say whether a navigation is the page's or a frame's, so a
-/// frame must never be answered by replacing the page. It is surely the `page`'s
-/// when the view already shows the target (a typed address, or the page's own
-/// server redirect). Otherwise, once the filter has the site it tells them apart
+/// frame must never be answered by replacing the page. When it is surely the
+/// `page`'s ([`page_navigation`]) the blocked page shows. Otherwise, once the filter has the site it tells them apart
 /// (only the page's own load fails); until then only a click shows the blocked
 /// page. New windows to a blocked site never open.
 pub fn stop(new_window: bool, page: bool, covered: bool, gesture: bool) -> Stop {
@@ -281,7 +288,7 @@ fn decide_policy(
             }
             if let Some((site, covered)) = guard.check(view, &uri) {
                 let new_window = kind == PolicyDecisionType::NewWindowAction;
-                let page = from.as_deref() == Some(uri.as_str());
+                let page = page_navigation(from.as_deref(), &uri, action.navigation_type());
                 let what = stop(new_window, page, covered, action.is_user_gesture());
                 if crate::app::debugging() {
                     eprintln!("safnet: {kind:?} to blocked {uri}: {what:?}");
@@ -353,6 +360,26 @@ mod tests {
         // be a frame, which must not replace the page.
         assert_eq!(stop(false, false, false, true), Stop::Show);
         assert_eq!(stop(false, false, false, false), Stop::Ignore);
+    }
+
+    #[test]
+    fn history_and_typed_loads_are_the_pages_own() {
+        let target = "https://bad.com/x";
+        let other = Some("https://ok.org/");
+        // Back/forward and reload only move the page itself (and may restore it
+        // from the page cache, which no filter sees).
+        assert!(page_navigation(other, target, NavigationType::BackForward));
+        assert!(page_navigation(other, target, NavigationType::Reload));
+        // A typed address or the page's own redirect: the view already shows it.
+        assert!(page_navigation(Some(target), target, NavigationType::Other));
+        // Anything else may be a frame's.
+        assert!(!page_navigation(other, target, NavigationType::Other));
+        assert!(!page_navigation(other, target, NavigationType::LinkClicked));
+        assert!(!page_navigation(
+            None,
+            target,
+            NavigationType::FormSubmitted
+        ));
     }
 
     #[test]

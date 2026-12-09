@@ -878,7 +878,8 @@ impl Chrome {
 
     /// SAFNET_DEBUG_PANEL=blocked|blocked-sites|search|confirm|hover|edit|downloads|default-yes
     /// opens that (default-yes: answers the first-run question Yes) after 4 s (for
-    /// screenshots); block|unblock act on the panel's site, js runs SAFNET_DEBUG_JS
+    /// screenshots); block|unblock act on the panel's site, block:<site> blocks that
+    /// site, back|forward move in history, js runs SAFNET_DEBUG_JS
     /// in the current page. Several, comma-separated, run 4 s apart. Debug builds only.
     #[cfg(debug_assertions)]
     fn debug_panel(&self) {
@@ -909,6 +910,9 @@ impl Chrome {
             "block" | "unblock" => {
                 self.panel_action(PanelAction::Block(w.panel_site(), what == "block"))
             }
+            "back" => w.act(crate::keys::Action::Back),
+            "forward" => w.act(crate::keys::Action::Forward),
+            _ if what.starts_with("block:") => w.set_blocked(&what[6..], true),
             "js" => {
                 let js = std::env::var("SAFNET_DEBUG_JS").unwrap_or_default();
                 if let Some(web) = w.current_web() {
