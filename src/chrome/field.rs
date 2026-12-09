@@ -73,6 +73,7 @@ impl Chrome {
         if focus_page && let Some(w) = self.win() {
             w.focus_page();
         }
+        self.settle();
         self.measure_badge();
         self.queue_allocate();
         self.queue_draw();

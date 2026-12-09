@@ -74,6 +74,12 @@ pub fn tuck_at(from: f64, to: f64, elapsed_ms: f64) -> f64 {
     from + (to - from) * ease_out(elapsed_ms / TUCK_MS)
 }
 
+/// Where the bar rests: away (1) when Ctrl+H hid it and nothing needs it
+/// (`busy`: typing an address, finding, or a panel open), else home (0).
+pub fn rest_tuck(hidden: bool, busy: bool) -> f64 {
+    if hidden && !busy { 1.0 } else { 0.0 }
+}
+
 /// A layout computed at tuck 0, moved down by the tuck amount.
 pub fn tucked(l: &Layout, tuck: f64) -> Layout {
     let dy = outline::tuck_drop(tuck);
@@ -425,6 +431,15 @@ mod tests {
         assert_eq!(cut.chars().count(), 32);
         assert!(cut.ends_with('…'));
         assert_eq!(ellipsize("ééééé", 3), "éé…");
+    }
+
+    #[test]
+    fn ctrl_h_keeps_the_bar_away_unless_in_use() {
+        assert_eq!(rest_tuck(false, false), 0.0);
+        assert_eq!(rest_tuck(false, true), 0.0);
+        assert_eq!(rest_tuck(true, false), 1.0);
+        // Typing an address, finding or a panel brings it back.
+        assert_eq!(rest_tuck(true, true), 0.0);
     }
 
     #[test]

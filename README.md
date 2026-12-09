@@ -3,8 +3,9 @@
 SafNet is the private web browser for [Safyre OS](https://github.com/JBirkett831/safyre-os),
 built on WebKitGTK 6 and written in Rust. It is shaped for the meniscus drop
 desktop: the page fills the drop, one glass bar floats near the bottom, and
-tabs are glass beads along the bottom curve (hover one for its name; Ctrl+H
-hides them).
+tabs are glass beads along the bottom curve (hover one for its name). Ctrl+H
+hides the beads and the bar so only the page shows; they come back while
+you type an address (Ctrl+L), find (Ctrl+F) or use a panel.
 
 ## Private by default
 

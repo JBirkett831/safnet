@@ -216,7 +216,13 @@ impl Chrome {
     pub fn attach(&self, w: &Rc<BrowserWindow>) {
         *self.imp().win.borrow_mut() = Rc::downgrade(w);
         install_css();
-        self.st().beads_hidden = w.main_store().pref("beads_hidden").as_deref() == Some("1");
+        let hidden = w.main_store().pref("beads_hidden").as_deref() == Some("1");
+        {
+            let mut st = self.st();
+            st.beads_hidden = hidden;
+            // Hidden with Ctrl+H last time: start with the bar away too.
+            st.tuck = rest_tuck(hidden, false);
+        }
 
         let motion = gtk::EventControllerMotion::new();
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -550,7 +556,7 @@ impl Chrome {
         self.queue_draw();
     }
 
-    /// Ctrl+H: hides or shows the beads, remembered.
+    /// Ctrl+H: hides or shows the beads and the bar, remembered.
     pub fn toggle_beads(&self) {
         let hidden = {
             let mut st = self.st();
@@ -566,6 +572,7 @@ impl Chrome {
         {
             eprintln!("safnet: saving beads_hidden: {e}");
         }
+        self.untuck();
         self.queue_allocate();
         self.queue_draw();
     }
@@ -583,9 +590,26 @@ impl Chrome {
         }
     }
 
-    /// Brings the bar back (pointer near, Ctrl+L, page load).
+    /// Brings the bar back (pointer near, Ctrl+L, page load), unless Ctrl+H
+    /// hid it and nothing needs it.
     pub fn untuck(&self) {
-        self.tuck_to(0.0);
+        self.tuck_to(self.rest());
+    }
+
+    /// Where the bar rests now (see `rest_tuck`).
+    fn rest(&self) -> f64 {
+        let st = self.imp().st.borrow();
+        rest_tuck(
+            st.beads_hidden,
+            st.mode != Mode::View || st.popup != Popup::None,
+        )
+    }
+
+    /// Done typing or with a panel: a hidden bar goes away again.
+    fn settle(&self) {
+        if self.rest() == 1.0 {
+            self.tuck_to(1.0);
+        }
     }
 
     fn tuck_to(&self, to: f64) {
@@ -672,6 +696,7 @@ impl Chrome {
             st.popup = Popup::None;
             st.popup_rect = None;
         }
+        self.settle();
         self.queue_allocate();
         self.queue_draw();
     }
