@@ -10,6 +10,7 @@ pub mod outline;
 pub mod panels;
 pub mod privacy;
 pub mod search;
+pub mod search_page;
 pub mod shape;
 pub mod site;
 pub mod store;
