@@ -17,15 +17,25 @@ const GAP: f64 = 8.0;
 
 /// What the bar shows for a URL: host + path, no scheme, query or "www.".
 pub fn display_address(url: &str) -> String {
+    let (host, path) = address_parts(url);
+    host + &path
+}
+
+/// The bar's address as (host, path): no scheme, sign-in part, query, fragment,
+/// leading "www." or trailing "/". The host is always shown whole; only the path
+/// may be cut to fit.
+pub fn address_parts(url: &str) -> (String, String) {
     if url.starts_with("safnet://") || url == "about:blank" {
-        return String::new();
+        return (String::new(), String::new());
     }
     let Some((_, rest)) = url.split_once("://") else {
-        return url.to_string();
+        return (String::new(), url.to_string());
     };
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let rest = rest.strip_prefix("www.").unwrap_or(rest);
-    rest.trim_end_matches('/').to_string()
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (host.to_string(), path.trim_end_matches('/').to_string())
 }
 
 /// `s` cut to `max` characters, ending in "…" when cut.
@@ -347,6 +357,36 @@ mod tests {
         assert_eq!(display_address("safnet://newtab"), "");
         assert_eq!(display_address("about:blank"), "");
         assert_eq!(display_address("file:///home/me/x.html"), "/home/me/x.html");
+    }
+
+    #[test]
+    fn address_drops_userinfo() {
+        assert_eq!(
+            address_parts("https://paypal.com@evil.example/login"),
+            ("evil.example".to_string(), "/login".to_string())
+        );
+        assert_eq!(
+            address_parts("https://u:p@a.org:8080/x?y=@z"),
+            ("a.org:8080".to_string(), "/x".to_string())
+        );
+        assert_eq!(display_address("https://user@a.org/"), "a.org");
+    }
+
+    #[test]
+    fn long_host_kept_whole_apart_from_the_path() {
+        let host = format!("login.bank.com.{}.evil.example", "x".repeat(80));
+        let url = format!("https://{host}/{}?q", "p".repeat(300));
+        let (h, path) = address_parts(&url);
+        assert_eq!(h, host);
+        assert_eq!(path, format!("/{}", "p".repeat(300)));
+        assert_eq!(
+            address_parts("file:///home/me/x.html"),
+            (String::new(), "/home/me/x.html".to_string())
+        );
+        assert_eq!(
+            address_parts("safnet://newtab"),
+            (String::new(), String::new())
+        );
     }
 
     #[test]

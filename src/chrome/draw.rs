@@ -245,13 +245,12 @@ impl Chrome {
             self.draw_lock(s, &p.lock, info.url.starts_with("https://"), c);
         }
         if mode == Mode::View {
-            let (text, colour) = if shown.is_empty() {
-                ("Search or type a URL".to_string(), with_alpha(c, 0.5))
+            if shown.is_empty() {
+                let tl = self.text_layout("Search or type a URL", BAR_TEXT_PX, Some(p.address.w));
+                self.label_at(s, &tl, p.address.x, cy, &with_alpha(c, 0.5));
             } else {
-                (shown, rgba(c))
-            };
-            let tl = self.text_layout(&text, BAR_TEXT_PX, Some(p.address.w));
-            self.label_at(s, &tl, p.address.x, cy, &colour);
+                self.draw_address(s, &info.url, &p.address, cy, &rgba(c));
+            }
         }
         if let (Some(r), Some((text, kind))) = (p.badge, self.badge_text()) {
             match kind {
@@ -280,6 +279,25 @@ impl Chrome {
                     }
                 }
             }
+        }
+    }
+
+    /// The host in full, then as much of the path as fits. A host wider than the
+    /// whole field loses its start, never its registrable end.
+    fn draw_address(&self, s: &gtk::Snapshot, url: &str, r: &Rect, cy: f64, c: &gdk::RGBA) {
+        let (host, path) = address_parts(url);
+        let hl = self.text_layout(&host, BAR_TEXT_PX, None);
+        let host_w = f64::from(hl.pixel_size().0);
+        if host_w > r.w {
+            hl.set_width((r.w.max(0.0) * f64::from(pango::SCALE)) as i32);
+            hl.set_ellipsize(pango::EllipsizeMode::Start);
+            self.label_at(s, &hl, r.x, cy, c);
+            return;
+        }
+        self.label_at(s, &hl, r.x, cy, c);
+        if !path.is_empty() {
+            let pl = self.text_layout(&path, BAR_TEXT_PX, Some(r.w - host_w));
+            self.label_at(s, &pl, r.x + host_w, cy, c);
         }
     }
 
