@@ -25,6 +25,9 @@ pub fn display_address(url: &str) -> String {
 /// leading "www." or trailing "/". The host is always shown whole; only the path
 /// may be cut to fit.
 pub fn address_parts(url: &str) -> (String, String) {
+    if let Some(q) = crate::search_page::query_of(url) {
+        return (q, String::new());
+    }
     if url.starts_with("safnet://") || url == "about:blank" {
         return (String::new(), String::new());
     }
@@ -346,20 +349,21 @@ pub fn ink(t: Tone) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::outline::{BEAD_R, Outline, layout};
+
     #[test]
     fn bar_shows_query() {
         assert_eq!(
             address_parts("safnet://search?q=rust%20gtk"),
-            (String::new(), String::new())
+            ("rust gtk".to_string(), String::new())
         );
+        assert_eq!(display_address("safnet://search?q=rust%20gtk"), "rust gtk");
         assert_eq!(bar_text("safnet://search?q=rust%20gtk"), "rust gtk");
         assert_eq!(bar_text("safnet://search?q=a&tab=images"), "a");
         assert_eq!(bar_text("safnet://newtab"), "");
         assert_eq!(bar_text("https://a.org/x?y=1"), "https://a.org/x?y=1");
     }
-
-    use super::*;
-    use crate::outline::{BEAD_R, Outline, layout};
 
     fn oval(tabs: usize, scroll: f64) -> Layout {
         let o = Outline {

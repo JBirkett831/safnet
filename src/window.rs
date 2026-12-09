@@ -41,10 +41,18 @@ pub fn zoomed(level: f64, a: Action) -> Option<f64> {
 
 /// Whether a finished load goes into history: web pages and SafNet searches.
 pub fn records_visit(private: bool, url: &str) -> bool {
-    !private
-        && (url.starts_with("https://")
-            || url.starts_with("http://")
-            || url.starts_with("safnet://search?"))
+    !private && (is_web(url) || is_plain_search(url))
+}
+
+/// An http(s) page.
+fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// The first page of a search's Pages tab: one history entry per search.
+fn is_plain_search(url: &str) -> bool {
+    crate::search_page::query_of(url)
+        .is_some_and(|q| crate::search_page::uri(&q, crate::search::Tab::Pages, 1) == url)
 }
 
 /// Blocked hosts to show for a page: none when the filter wasn't on it.
@@ -774,7 +782,7 @@ impl BrowserWindow {
             if let Some(url) = pending {
                 self.debug(&format!("filter ready: loading {url}"));
                 view.web.load_uri(&url);
-            } else if !was && view.filtered.get() && records_visit(false, &uri) {
+            } else if !was && view.filtered.get() && is_web(&uri) {
                 self.debug(&format!("filter ready: reloading {uri}"));
                 view.web.reload();
             }
@@ -870,7 +878,7 @@ impl BrowserWindow {
             Action::Bookmark => {
                 let tab = self.tabs.borrow().current().cloned();
                 // Web pages only, as for history; private windows bookmark too.
-                if let Some(tab) = tab.filter(|t| records_visit(false, &t.url))
+                if let Some(tab) = tab.filter(|t| is_web(&t.url))
                     && let Err(e) = self.app.store.toggle_bookmark(&tab.url, &tab.title)
                 {
                     eprintln!("safnet: bookmark: {e}");
@@ -963,6 +971,10 @@ mod tests {
         assert!(!records_visit(false, "safnet://newtab"));
         assert!(records_visit(false, "safnet://search?q=x"));
         assert!(!records_visit(true, "safnet://search?q=x"));
+        assert!(!records_visit(false, "safnet://search?q=x&tab=images"));
+        assert!(!records_visit(false, "safnet://search?q=x&p=2"));
+        assert!(!records_visit(false, "safnet://search"));
+        assert!(is_web("http://a.org") && !is_web("safnet://search?q=x"));
         assert!(!records_visit(false, "about:blank"));
         assert!(!records_visit(false, "data:text/html,hi"));
         assert!(!records_visit(false, ""));
