@@ -11,7 +11,7 @@ use webkit6::{LoadEvent, WebView};
 
 use crate::address::{Search, resolve};
 use crate::app::App;
-use crate::blocking::blocked_hosts;
+use crate::blocking::{Matcher, blocked_hosts};
 use crate::chrome::Chrome;
 use crate::downloads::Downloads;
 use crate::keys::{self, Action};
@@ -43,6 +43,26 @@ pub fn records_visit(private: bool, url: &str) -> bool {
     !private && (url.starts_with("https://") || url.starts_with("http://"))
 }
 
+/// Blocked hosts to show for a page: none when the filter wasn't on it.
+pub fn page_blocked(
+    filtered: bool,
+    m: &Matcher,
+    page: &str,
+    resources: &[(String, String)],
+) -> Vec<(String, usize)> {
+    if filtered {
+        blocked_hosts(m, page, resources)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether loading `url` waits for the content filter: web pages do, until it's
+/// ready or the wait `gave_up`.
+pub fn defers_load(have_filter: bool, gave_up: bool, url: &str) -> bool {
+    !have_filter && !gave_up && (url.starts_with("https://") || url.starts_with("http://"))
+}
+
 /// The site of a URL, or "" when it has no host.
 fn site_of_url(url: &str) -> String {
     host_of(url).map(|h| site_of(&h)).unwrap_or_default()
@@ -57,6 +77,8 @@ struct View {
     resources: RefCell<Vec<(String, String)>>,
     /// Blocked hosts with counts for the current page (for the blocked panel).
     blocked: RefCell<Vec<(String, usize)>>,
+    /// A web page to load once the content filter is ready.
+    pending: RefCell<Option<String>>,
 }
 
 pub struct BrowserWindow {
@@ -235,8 +257,9 @@ impl BrowserWindow {
                 eprintln!("safnet: allowing {site}: {e}");
             }
         }
-        for view in self.views.borrow().values() {
+        for (id, view) in self.views.borrow().iter() {
             self.refilter(view, false);
+            self.count_blocked(*id, view);
         }
         self.apply_cookie_policy();
         if let Some(v) = self.current_view() {
@@ -301,14 +324,41 @@ impl BrowserWindow {
             filtered: Cell::new(filter.is_some()),
             resources: RefCell::new(Vec::new()),
             blocked: RefCell::new(Vec::new()),
+            pending: RefCell::new(None),
         });
         self.connect_view(id, &view);
         self.stack.add_child(&web);
-        self.views.borrow_mut().insert(id, view);
+        self.views.borrow_mut().insert(id, view.clone());
         if related.is_none() {
-            web.load_uri(&self.tab_url(id));
+            self.load_in(&view, &self.tab_url(id));
         }
         web
+    }
+
+    /// Loads `url` in `view`, or keeps it for when the content filter is ready.
+    fn load_in(&self, view: &View, url: &str) {
+        if defers_load(
+            self.app.filter().is_some(),
+            self.app.gave_up_on_filter(),
+            url,
+        ) {
+            *view.pending.borrow_mut() = Some(url.to_string());
+            self.app.wait_for_filter();
+            self.debug(&format!("waiting for the filter to load {url}"));
+        } else {
+            view.pending.borrow_mut().take();
+            view.web.load_uri(url);
+        }
+    }
+
+    /// The filter isn't coming (soon): load the pages that waited for it.
+    pub fn load_waiting(&self) {
+        for view in self.views.borrow().values() {
+            let url = view.pending.borrow_mut().take();
+            if let Some(url) = url {
+                view.web.load_uri(&url);
+            }
+        }
     }
 
     fn tab_url(&self, id: TabId) -> String {
@@ -445,7 +495,8 @@ impl BrowserWindow {
     fn count_blocked(&self, id: TabId, view: &View) {
         if let Some(m) = self.app.matcher() {
             let page = self.tab_url(id);
-            *view.blocked.borrow_mut() = blocked_hosts(&m, &page, &view.resources.borrow());
+            *view.blocked.borrow_mut() =
+                page_blocked(view.filtered.get(), &m, &page, &view.resources.borrow());
             self.chrome.refresh();
             self.debug(&format!("blocked {:?}", view.blocked.borrow()));
         }
@@ -488,10 +539,22 @@ impl BrowserWindow {
         }
     }
 
-    /// Called when the app compiled a (new) filter.
+    /// Called when the app compiled a (new) filter: pages waiting for it load,
+    /// pages loaded without it load again.
     pub fn filter_changed(&self) {
-        for view in self.views.borrow().values() {
+        for (id, view) in self.views.borrow().iter() {
+            let was = view.filtered.get();
             self.refilter(view, true);
+            let pending = view.pending.borrow_mut().take();
+            let uri = view.web.uri().map(|u| u.to_string()).unwrap_or_default();
+            if let Some(url) = pending {
+                self.debug(&format!("filter ready: loading {url}"));
+                view.web.load_uri(&url);
+            } else if !was && view.filtered.get() && records_visit(false, &uri) {
+                self.debug(&format!("filter ready: reloading {uri}"));
+                view.web.reload();
+            }
+            self.count_blocked(*id, view);
         }
     }
 
@@ -540,7 +603,7 @@ impl BrowserWindow {
     pub fn load(&self, input: &str) {
         let url = self.resolve(input);
         if let Some(view) = self.current_view() {
-            view.web.load_uri(&url);
+            self.load_in(&view, &url);
         }
     }
 
@@ -627,6 +690,33 @@ mod tests {
         assert_eq!(zoomed(0.3, Action::ZoomOut), Some(0.3));
         assert_eq!(zoomed(5.0, Action::ZoomIn), Some(5.0));
         assert_eq!(zoomed(1.0, Action::Reload), None);
+    }
+
+    #[test]
+    fn unfiltered_pages_count_nothing_blocked() {
+        let m = crate::blocking::Matcher::new(&["||tracker.example^"]);
+        let res = [(
+            "https://tracker.example/t.js".to_string(),
+            "script".to_string(),
+        )];
+        let page = "https://news.org/";
+        assert_eq!(
+            page_blocked(true, &m, page, &res),
+            [("tracker.example".to_string(), 1)]
+        );
+        // allowed site, or no filter yet: nothing was blocked
+        assert!(page_blocked(false, &m, page, &res).is_empty());
+    }
+
+    #[test]
+    fn web_loads_wait_for_the_filter() {
+        assert!(defers_load(false, false, "https://a.org/"));
+        assert!(defers_load(false, false, "http://a.org/"));
+        assert!(!defers_load(false, false, "safnet://newtab"));
+        assert!(!defers_load(false, false, "file:///home/me/a.html"));
+        assert!(!defers_load(true, false, "https://a.org/"));
+        // after the safety timeout everything loads
+        assert!(!defers_load(false, true, "https://a.org/"));
     }
 
     #[test]

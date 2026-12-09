@@ -33,6 +33,8 @@ pub const MAKE_DEFAULT: [&str; 4] = [
     "default-web-browser",
     "safnet.desktop",
 ];
+/// How long web pages wait for the first filter before loading without it.
+const FILTER_WAIT: Duration = Duration::from_secs(15);
 /// How long quitting waits for the website data cleanup.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -168,6 +170,10 @@ pub struct App {
     /// Launches waiting for startup (stored filter, interrupted cleanup).
     queued: RefCell<Option<Vec<Launch>>>,
     cleaning: Cell<bool>,
+    /// Web pages are waiting for the filter (its timeout is set).
+    filter_wait: Cell<bool>,
+    /// The filter didn't come in time (or failed): pages load without it.
+    filter_gave_up: Cell<bool>,
     /// Keeps the app running while a download saves, even with no window open.
     download_hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
@@ -204,6 +210,8 @@ impl App {
             next_number: Cell::new(0),
             queued: RefCell::new(Some(Vec::new())),
             cleaning: Cell::new(false),
+            filter_wait: Cell::new(false),
+            filter_gave_up: Cell::new(false),
             download_hold: RefCell::new(None),
         })
     }
@@ -410,6 +418,36 @@ impl App {
         self.filter.borrow().clone()
     }
 
+    /// True once pages stopped waiting for the filter (timeout or failed compile).
+    pub fn gave_up_on_filter(&self) -> bool {
+        self.filter_gave_up.get()
+    }
+
+    /// A page waits for the filter: after FILTER_WAIT it loads anyway.
+    pub fn wait_for_filter(self: &Rc<Self>) {
+        if self.filter_wait.replace(true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(FILTER_WAIT, move || {
+            if let Some(app) = me.upgrade() {
+                app.give_up_on_filter();
+            }
+        });
+    }
+
+    fn give_up_on_filter(&self) {
+        if self.filter.borrow().is_some() || self.filter_gave_up.replace(true) {
+            return;
+        }
+        if debugging() {
+            eprintln!("safnet: no filter yet: loading waiting pages without it");
+        }
+        for w in self.windows.borrow().iter() {
+            w.load_waiting();
+        }
+    }
+
     /// The matcher for counting blocked resources; built on a worker thread on first use.
     pub fn matcher(self: &Rc<Self>) -> Option<Rc<Matcher>> {
         if let Some(m) = self.matcher.borrow().as_ref() {
@@ -479,6 +517,9 @@ impl App {
                     Ok(f) => {
                         *app.filter.borrow_mut() = Some(f);
                         app.set_pref("filter_hash", &hash);
+                        if debugging() {
+                            eprintln!("safnet: filter ready");
+                        }
                         for w in app.windows.borrow().iter() {
                             w.filter_changed();
                         }
@@ -493,6 +534,9 @@ impl App {
         self.compiling.set(false);
         if self.compile_again.replace(false) {
             self.refresh_filter();
+        } else {
+            // No filter came of it: don't keep pages waiting.
+            self.give_up_on_filter();
         }
     }
 
