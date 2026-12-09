@@ -411,11 +411,14 @@ impl BrowserWindow {
             }
         });
         let me = self.me.clone();
+        let v = Rc::downgrade(view);
         web::on_message(web, "safnetSignin", move |msg| {
-            // Private windows keep no sign-ins.
-            if let Some(w) = me.upgrade().filter(|w| !w.private)
-                && let Some(site) = privacy::signin_site(msg)
-            {
+            // Private windows keep no sign-ins; only the tab's own site can be kept.
+            let (Some(w), Some(v)) = (me.upgrade().filter(|w| !w.private), v.upgrade()) else {
+                return;
+            };
+            let top = v.web.uri().map(|u| u.to_string()).unwrap_or_default();
+            if let Some(site) = privacy::top_signin_site(msg, &top) {
                 w.set_kept(&site, true);
             }
         });

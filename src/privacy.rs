@@ -27,6 +27,14 @@ pub fn signin_site(message: &str) -> Option<String> {
     (!host.is_empty()).then(|| site_of(host))
 }
 
+/// The site a sign-in message names, when it is the site of the tab's top page
+/// `top_url` (a frame of another site can't make itself kept).
+pub fn top_signin_site(message: &str, top_url: &str) -> Option<String> {
+    let site = signin_site(message)?;
+    let top = host_of(top_url).map(|h| site_of(&h))?;
+    (site == top).then_some(site)
+}
+
 /// The `(url, kind)` items of a resources script message; malformed input gives nothing.
 pub fn resources(message: &str) -> Vec<(String, String)> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(message) else {
@@ -111,6 +119,19 @@ mod tests {
         assert_eq!(signin_site("garbage"), None);
         assert_eq!(signin_site(r#"{"host":""}"#), None);
         assert_eq!(signin_site(r#"{"other":"x"}"#), None);
+    }
+
+    #[test]
+    fn signin_counts_only_for_the_top_site() {
+        let msg = r#"{"host":"accounts.google.com"}"#;
+        assert_eq!(
+            top_signin_site(msg, "https://mail.google.com/x").as_deref(),
+            Some("google.com")
+        );
+        // a frame of another site reports its own host: not kept
+        assert_eq!(top_signin_site(msg, "https://news.com/"), None);
+        assert_eq!(top_signin_site(msg, ""), None);
+        assert_eq!(top_signin_site("garbage", "https://google.com/"), None);
     }
 
     #[test]
