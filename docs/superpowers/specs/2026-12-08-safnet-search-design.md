@@ -136,8 +136,9 @@ nobody pays for anything.
   exist; the builder lists what else works), plus prices read from the
   structured product data (schema.org `Offer`) on product pages found by
   the Pages engines for the same search.
-- **Open (owner decides before stage 3):** fetch product pages
-  automatically, only on "Compare prices" (Claude's pick), or never.
+- **Owner's decision:** product pages are fetched only when the user
+  selects "Compare prices" (never automatically), with no cookies or
+  referrer, and a capped number of pages per search.
 - Shows a grid: image, name, price, store. Listings that look like the
   same item are grouped, with the cheapest store first.
 - Honest about gaps: a quiet line saying prices come from the stores
