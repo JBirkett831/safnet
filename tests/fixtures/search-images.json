@@ -1,0 +1,4 @@
+{"query":"cat","results":[
+{"url":"https://example.org/cats","title":"A cat","content":"cute","img_src":"https://example.org/cat-full.jpg","thumbnail_src":"https://example.org/cat-thumb.jpg","template":"images.html","category":"images"},
+{"url":"https://example.org/dogs","title":"No thumb","img_src":"https://example.org/dog-full.jpg","thumbnail_src":null,"template":"images.html"}
+]}

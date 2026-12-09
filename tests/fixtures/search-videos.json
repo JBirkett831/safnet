@@ -1,0 +1,4 @@
+{"query":"cat","results":[
+{"url":"https://www.youtube.com/watch?v=abc","title":"Cat video","content":"A funny cat","thumbnail":"https://i.ytimg.com/vi/abc/hq.jpg","length":"3:15","template":"videos.html","category":"videos"},
+{"url":"https://example.org/v2","title":"Bare video","template":"videos.html"}
+]}

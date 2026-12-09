@@ -9,6 +9,7 @@ pub mod newtab;
 pub mod outline;
 pub mod panels;
 pub mod privacy;
+pub mod search;
 pub mod shape;
 pub mod site;
 pub mod store;
