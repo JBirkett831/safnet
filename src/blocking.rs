@@ -114,7 +114,12 @@ pub fn blocked_target(uri: &str, blocked: &HashSet<String>) -> Option<String> {
     {
         return None;
     }
-    let site = site_of(&host_of(uri)?);
+    // Unicode names in their ASCII (punycode) form, as the list holds them.
+    let host = host_of(uri)?;
+    let host = idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL)
+        .map(|h| h.into_owned())
+        .unwrap_or(host);
+    let site = site_of(&host);
     blocked.contains(&site).then_some(site)
 }
 
@@ -375,6 +380,11 @@ mod tests {
                 "{dot}"
             );
         }
+        let idn: HashSet<String> = ["xn--bcher-kva.de".to_string()].into();
+        assert_eq!(
+            blocked_target("https://www.Bücher.de/x", &idn).as_deref(),
+            Some("xn--bcher-kva.de")
+        );
         for no in [
             "about:blank",
             "safnet://newtab",

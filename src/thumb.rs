@@ -10,6 +10,20 @@ use percent_encoding::percent_decode_str;
 /// The most a thumbnail may weigh.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECTS: u32 = 3;
+/// Raster image types a thumbnail may be. Not SVG (or any type not listed):
+/// opened as a page, its scripts would run in the safnet: origin.
+const RASTER: [&str; 8] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+/// Sent with every thumbnail, so one opened on its own can do nothing.
+pub const CSP: &str = "default-src 'none'; sandbox";
 
 /// The thumbnail address in a `safnet://thumb?url=…` request, if it is one.
 pub fn parse_uri(uri: &str) -> Option<String> {
@@ -40,9 +54,7 @@ fn media_type(content_type: &str) -> String {
 
 /// Whether a reply with `content_type` and `len` (if given) is a thumbnail to show.
 pub fn accept(content_type: &str, len: Option<u64>) -> bool {
-    // Not SVG: opened as a page, its scripts would run in the safnet: origin.
-    let ty = media_type(content_type);
-    ty.starts_with("image/") && ty != "image/svg+xml" && len.is_none_or(|l| l <= MAX_BYTES)
+    RASTER.contains(&media_type(content_type).as_str()) && len.is_none_or(|l| l <= MAX_BYTES)
 }
 
 /// `path` with its `.` and `..` segments collapsed (RFC 3986 5.2.4).
@@ -324,9 +336,35 @@ mod tests {
             "image/svg+xml",
             "IMAGE/SVG+XML; charset=utf-8",
             " image/svg+xml ",
+            "image/x+xml",
+            "image/svg",
+            "image/",
+            "image/html",
         ] {
             assert!(!accept(t, Some(10)), "{t}");
         }
+    }
+
+    #[test]
+    fn thumb_accepts_raster_types() {
+        for t in [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/avif",
+            "image/bmp",
+            "image/x-icon",
+            "image/vnd.microsoft.icon",
+            " Image/WebP ; q=1",
+        ] {
+            assert!(accept(t, Some(10)), "{t}");
+        }
+    }
+
+    #[test]
+    fn thumb_csp_forbids_everything() {
+        assert_eq!(CSP, "default-src 'none'; sandbox");
     }
 
     #[test]

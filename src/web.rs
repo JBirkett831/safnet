@@ -7,11 +7,12 @@ use std::rc::Rc;
 use gtk::{gdk, gio, glib};
 
 use webkit6::prelude::*;
+use webkit6::soup;
 use webkit6::{
     BackForwardListItem, CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision,
     NavigationType, NetworkSession, PolicyDecision, PolicyDecisionType, ResponsePolicyDecision,
-    Settings, URISchemeRequest, UserContentFilter, UserContentInjectedFrames, UserContentManager,
-    UserScript, UserScriptInjectionTime, WebContext, WebView,
+    Settings, URISchemeRequest, URISchemeResponse, UserContentFilter, UserContentInjectedFrames,
+    UserContentManager, UserScript, UserScriptInjectionTime, WebContext, WebView,
 };
 
 use crate::blocked_page;
@@ -100,6 +101,20 @@ fn finish_bytes(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
     req.finish(&stream, len, Some(content_type));
 }
 
+/// A thumbnail, with a policy that lets it do nothing if opened on its own.
+fn finish_thumb(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
+    let bytes = glib::Bytes::from_owned(bytes);
+    let len = bytes.len() as i64;
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+    let response = URISchemeResponse::new(&stream, len);
+    response.set_status(200, Some("OK"));
+    response.set_content_type(content_type);
+    let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
+    headers.append("Content-Security-Policy", thumb::CSP);
+    response.set_http_headers(headers);
+    req.finish_with_response(&response);
+}
+
 fn finish_html(req: &URISchemeRequest, page: String) {
     finish_bytes(req, page.into_bytes(), "text/html");
 }
@@ -120,7 +135,13 @@ fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<Stri
     let req = req.clone();
     glib::spawn_future_local(async move {
         let page = gio::spawn_blocking(move || {
-            let hits = search::query(&socket, &search.q, search.tab, search.page);
+            let hits = search::query_starting(
+                &socket,
+                &search.q,
+                search.tab,
+                search.page,
+                search::start_service,
+            );
             search_page::html(&search, Some(&hits), &blocked)
         })
         .await;
@@ -149,7 +170,7 @@ fn serve_thumb(req: &URISchemeRequest, uri: &str, blocked: HashSet<String>) {
         })
         .await;
         match image {
-            Ok(Ok((bytes, content_type))) => finish_bytes(&req, bytes, &content_type),
+            Ok(Ok((bytes, content_type))) => finish_thumb(&req, bytes, &content_type),
             Ok(Err(e)) => {
                 if crate::app::debugging() {
                     eprintln!("safnet: thumbnail: {e:#}");

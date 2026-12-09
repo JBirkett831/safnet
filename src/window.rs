@@ -41,7 +41,21 @@ pub fn zoomed(level: f64, a: Action) -> Option<f64> {
 
 /// Whether a finished load goes into history: web pages and SafNet searches.
 pub fn records_visit(private: bool, url: &str) -> bool {
-    !private && (is_web(url) || is_plain_search(url))
+    history_url(private, url).is_some()
+}
+
+/// The address a load goes into history under, if it does: a web page as it
+/// is; a search's first Pages page (typed, or sent from the results page's
+/// own form as `?q=a+b&tab=pages`) under its one canonical address, so each
+/// search is one entry.
+pub fn history_url(private: bool, url: &str) -> Option<String> {
+    if private {
+        return None;
+    }
+    if is_web(url) {
+        return Some(url.to_string());
+    }
+    plain_search(url)
 }
 
 /// An http(s) page.
@@ -49,10 +63,12 @@ fn is_web(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
-/// The first page of a search's Pages tab: one history entry per search.
-fn is_plain_search(url: &str) -> bool {
-    crate::search_page::query_of(url)
-        .is_some_and(|q| crate::search_page::uri(&q, crate::search::Tab::Pages, 1) == url)
+/// The canonical address of the first page of a search's Pages tab.
+fn plain_search(url: &str) -> Option<String> {
+    use crate::search::Tab;
+    let r = crate::search_page::parse_uri(url)?;
+    (r.tab == Tab::Pages && r.page == 1 && !r.q.trim().is_empty())
+        .then(|| crate::search_page::uri(&r.q, Tab::Pages, 1))
 }
 
 /// Blocked hosts to show for a page: none when the filter wasn't on it.
@@ -585,8 +601,8 @@ impl BrowserWindow {
                 }
                 let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
                 if !title.is_empty()
-                    && records_visit(w.private, &uri)
-                    && let Err(e) = w.store.retitle(&uri, &title)
+                    && let Some(url) = history_url(w.private, &uri)
+                    && let Err(e) = w.store.retitle(&url, &title)
                 {
                     eprintln!("safnet: history: {e}");
                 }
@@ -640,9 +656,9 @@ impl BrowserWindow {
             }
             if event == LoadEvent::Finished {
                 let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
-                if records_visit(w.private, &uri) {
+                if let Some(url) = history_url(w.private, &uri) {
                     let title = web.title().map(|t| t.to_string()).unwrap_or_default();
-                    if let Err(e) = w.store.visit(&uri, &title) {
+                    if let Err(e) = w.store.visit(&url, &title) {
                         eprintln!("safnet: history: {e}");
                     }
                 }
@@ -978,5 +994,35 @@ mod tests {
         assert!(!records_visit(false, "about:blank"));
         assert!(!records_visit(false, "data:text/html,hi"));
         assert!(!records_visit(false, ""));
+    }
+
+    #[test]
+    fn searches_from_the_results_form_are_recorded_canonically() {
+        let form = "safnet://search?q=a+b&tab=pages";
+        assert!(records_visit(false, form));
+        assert!(!records_visit(true, form));
+        assert_eq!(
+            history_url(false, form).as_deref(),
+            Some("safnet://search?q=a%20b")
+        );
+        assert_eq!(
+            history_url(false, "safnet://search?q=rust+gtk&tab=pages").as_deref(),
+            Some(crate::search_page::uri("rust gtk", crate::search::Tab::Pages, 1).as_str())
+        );
+        assert_eq!(history_url(true, form), None);
+        assert_eq!(
+            history_url(false, "https://a.org/x").as_deref(),
+            Some("https://a.org/x")
+        );
+        for no in [
+            "safnet://search?q=a+b&tab=images",
+            "safnet://search?q=a+b&tab=pages&p=2",
+            "safnet://search?q=&tab=pages",
+            "safnet://search?q=+&tab=pages",
+            "safnet://newtab",
+        ] {
+            assert_eq!(history_url(false, no), None, "{no}");
+            assert!(!records_visit(false, no), "{no}");
+        }
     }
 }

@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
@@ -80,6 +82,56 @@ pub fn query(socket: &Path, q: &str, tab: Tab, page: u32) -> Result<Vec<Hit>> {
     query_with_timeout(socket, q, tab, page, Duration::from_secs(10))
 }
 
+/// Blocking; call off the main thread. Like [`query`], but when the socket
+/// isn't there (just installed: the package enables the socket but doesn't
+/// start it in running sessions) it calls `start` and asks once more.
+pub fn query_starting(
+    socket: &Path,
+    q: &str,
+    tab: Tab,
+    page: u32,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<Vec<Hit>> {
+    match query(socket, q, tab, page) {
+        Err(e) if is_missing(&e) => {
+            start().context("starting the search service")?;
+            query(socket, q, tab, page)
+        }
+        r => r,
+    }
+}
+
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Runs `run` the first time only; later calls fail without running it.
+pub fn start_once(tried: &AtomicBool, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    if tried.swap(true, Ordering::SeqCst) {
+        bail!("already tried to start the search service");
+    }
+    run()
+}
+
+static START_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// Blocking. `systemctl --user start safnet-search.socket`, once per process.
+pub fn start_service() -> Result<()> {
+    start_once(&START_TRIED, || {
+        let status = Command::new("systemctl")
+            .args(["--user", "start", "safnet-search.socket"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .context("running systemctl")?;
+        if !status.success() {
+            bail!("systemctl --user start safnet-search.socket: {status}");
+        }
+        Ok(())
+    })
+}
+
 pub fn query_with_timeout(
     socket: &Path,
     q: &str,
@@ -116,12 +168,37 @@ fn text(v: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A video's length: as sent, or seconds as m:ss (h:mm:ss from an hour).
+fn length(v: &Value) -> Option<String> {
+    if let Some(s) = text(v, "length") {
+        return Some(s);
+    }
+    let secs = v
+        .get("length")?
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0)? as u64;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    Some(if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    })
+}
+
 pub fn parse(json: &str, tab: Tab) -> Result<Vec<Hit>> {
     let v: Value = serde_json::from_str(json).context("search reply is not JSON")?;
     let results = v
         .get("results")
         .and_then(Value::as_array)
         .context("no results array")?;
+    // Every engine failing still comes back 200, with nothing found.
+    let down = v
+        .get("unresponsive_engines")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if results.is_empty() && down {
+        bail!("no search engine answered");
+    }
     Ok(results
         .iter()
         .map(|r| {
@@ -130,7 +207,7 @@ pub fn parse(json: &str, tab: Tab) -> Result<Vec<Hit>> {
                     text(r, "thumbnail_src").or_else(|| text(r, "img_src")),
                     None,
                 ),
-                Tab::Videos => (text(r, "thumbnail"), text(r, "length")),
+                Tab::Videos => (text(r, "thumbnail"), length(r)),
                 _ => (None, None),
             };
             Hit {
@@ -192,6 +269,43 @@ mod tests {
     }
 
     #[test]
+    fn all_engines_failing_is_error() {
+        const DOWN: &str = include_str!("../tests/fixtures/search-unresponsive.json");
+        assert!(parse(DOWN, Tab::Pages).is_err());
+        // Some engines failing with results is fine; none failing and no results is "nothing found".
+        let partial = r#"{"results":[{"url":"https://a.org","title":"A"}],"unresponsive_engines":[["brave","timeout"]]}"#;
+        assert_eq!(parse(partial, Tab::Pages).unwrap().len(), 1);
+        let empty = r#"{"results":[],"unresponsive_engines":[]}"#;
+        assert!(parse(empty, Tab::Pages).unwrap().is_empty());
+        assert!(parse(r#"{"results":[]}"#, Tab::Pages).unwrap().is_empty());
+    }
+
+    #[test]
+    fn numeric_video_length() {
+        let json = r#"{"results":[
+            {"url":"https://a.org/1","length":195},
+            {"url":"https://a.org/2","length":3725.4},
+            {"url":"https://a.org/3","length":7},
+            {"url":"https://a.org/4","length":-5},
+            {"url":"https://a.org/5","length":"12:01"}]}"#;
+        let d: Vec<_> = parse(json, Tab::Videos)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.duration)
+            .collect();
+        assert_eq!(
+            d,
+            [
+                Some("3:15".into()),
+                Some("1:02:05".into()),
+                Some("0:07".into()),
+                None,
+                Some("12:01".into())
+            ]
+        );
+    }
+
+    #[test]
     fn garbage_is_error() {
         assert!(parse("<html>", Tab::Pages).is_err());
         assert!(parse("{}", Tab::Pages).is_err());
@@ -243,6 +357,67 @@ mod tests {
     #[test]
     fn missing_socket_is_error() {
         assert!(query(Path::new("/nonexistent/x.sock"), "a", Tab::Pages, 1).is_err());
+    }
+
+    #[test]
+    fn missing_socket_starts_service_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let mut started = 0;
+        let h = query_starting(&path, "rust", Tab::Pages, 1, || {
+            started += 1;
+            // What systemd does on `start safnet-search.socket`: the socket appears.
+            let l = UnixListener::bind(&path).unwrap();
+            let reply = format!("HTTP/1.0 200 OK\r\n\r\n{GENERAL}");
+            std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                c.write_all(reply.as_bytes()).unwrap();
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(started, 1);
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn failed_start_is_error() {
+        let mut started = 0;
+        let r = query_starting(Path::new("/nonexistent/x.sock"), "a", Tab::Pages, 1, || {
+            started += 1;
+            anyhow::bail!("systemctl failed")
+        });
+        assert!(r.is_err());
+        assert_eq!(started, 1);
+    }
+
+    #[test]
+    fn other_errors_do_not_start_service() {
+        let (_d, p) = serve(Some(b"HTTP/1.0 500 Oops\r\n\r\n{}".to_vec()));
+        let mut started = false;
+        assert!(
+            query_starting(&p, "a", Tab::Pages, 1, || {
+                started = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!started);
+    }
+
+    #[test]
+    fn start_is_tried_once() {
+        let tried = AtomicBool::new(false);
+        let mut runs = 0;
+        let mut run = || {
+            runs += 1;
+            Ok(())
+        };
+        assert!(start_once(&tried, &mut run).is_ok());
+        assert!(start_once(&tried, &mut run).is_err());
+        assert_eq!(runs, 1);
     }
 
     #[test]

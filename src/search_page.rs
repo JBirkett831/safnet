@@ -4,7 +4,7 @@
 use crate::blocking::blocked_target;
 use crate::newtab::escape;
 use crate::search::{Hit, Tab};
-use crate::site::host_of;
+use crate::site::{host_of, site_of_input};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::collections::HashSet;
 
@@ -139,9 +139,10 @@ pub fn html(
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n\
+         <meta name=\"referrer\" content=\"no-referrer\">\n\
          <title>{title}</title>\n<style>\n{CSS}</style></head>\n\
          <body><main>\n\
-         <form action=\"safnet://search\"><input type=\"search\" name=\"q\" value=\"{q}\" autofocus>\
+         <form action=\"safnet://search\"><input type=\"search\" name=\"q\" value=\"{q}\">\
          <input type=\"hidden\" name=\"tab\" value=\"{}\"></form>\n\
          <nav>\n{tabs}</nav>\n{body}</main></body></html>\n",
         req.tab.param()
@@ -149,9 +150,14 @@ pub fn html(
 }
 
 fn results(req: &SearchReq, all: &[Hit], blocked: &HashSet<String>) -> String {
+    // Blocked sites in their ASCII (punycode) form, as `blocked_target` compares.
+    let blocked: HashSet<String> = blocked
+        .iter()
+        .map(|b| site_of_input(b).unwrap_or_else(|| b.clone()))
+        .collect();
     let shown: Vec<&Hit> = all
         .iter()
-        .filter(|h| is_web(&h.url) && blocked_target(&h.url, blocked).is_none())
+        .filter(|h| is_web(&h.url) && blocked_target(&h.url, &blocked).is_none())
         .filter(|h| req.tab != Tab::Images || h.thumb.as_deref().is_some_and(is_web))
         .collect();
     let mut out = String::new();
@@ -306,6 +312,34 @@ mod tests {
         );
         assert!(!out.contains("bad.com"));
         assert!(out.contains("https://good.com"));
+    }
+
+    #[test]
+    fn drops_blocked_unicode_hosts() {
+        let out = page(
+            &req("q", Tab::Pages, 1),
+            vec![hit("https://bücher.de/x"), hit("https://good.com")],
+            &["xn--bcher-kva.de"],
+        );
+        assert!(!out.contains("bücher.de"), "{out}");
+        assert!(out.contains("https://good.com"));
+        let out = page(
+            &req("q", Tab::Pages, 1),
+            vec![
+                hit("https://www.xn--bcher-kva.de/x"),
+                hit("https://good.com"),
+            ],
+            &["bücher.de"],
+        );
+        assert!(!out.contains("xn--bcher-kva.de"), "{out}");
+        assert!(out.contains("https://good.com"));
+    }
+
+    #[test]
+    fn keys_scroll_and_no_referrer() {
+        let out = page(&req("q", Tab::Pages, 1), vec![hit("https://a.com")], NONE);
+        assert!(!out.contains("autofocus"));
+        assert!(out.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
     }
 
     #[test]
