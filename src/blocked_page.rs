@@ -40,6 +40,20 @@ pub fn html(site: &str) -> String {
     )
 }
 
+/// The blocked page's address for `site`.
+pub fn url(site: &str) -> String {
+    format!(
+        "safnet://blocked?site={}",
+        utf8_percent_encode(site, NON_ALPHANUMERIC)
+    )
+}
+
+/// The site a blocked page (`safnet://blocked?site=…`) is about.
+pub fn page_site(uri: &str) -> Option<String> {
+    let site = uri.strip_prefix("safnet://blocked?site=")?;
+    site_of_input(&percent_decode_str(site).decode_utf8().ok()?)
+}
+
 /// The site to unblock, only for a `safnet://unblock?site=…` navigation that came
 /// from the blocked page itself (`from`), so no web page can unblock a site.
 pub fn unblock_target(uri: &str, from: Option<&str>) -> Option<String> {
@@ -78,6 +92,16 @@ mod tests {
             unblock_target("https://x.com/", Some("safnet://blocked")),
             None
         );
+    }
+
+    #[test]
+    fn page_url_round_trips() {
+        let u = url("example.co.uk");
+        assert_eq!(u, "safnet://blocked?site=example%2Eco%2Euk");
+        assert_eq!(page_site(&u).as_deref(), Some("example.co.uk"));
+        assert_eq!(page_site("safnet://blocked?site=").as_deref(), None);
+        assert_eq!(page_site("safnet://newtab"), None);
+        assert_eq!(page_site("https://x.com/?site=x.com"), None);
     }
 
     #[test]

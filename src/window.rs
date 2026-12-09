@@ -11,6 +11,7 @@ use webkit6::{LoadEvent, WebView};
 
 use crate::address::{Search, resolve};
 use crate::app::App;
+use crate::blocked_page;
 use crate::blocking::{Matcher, blocked_hosts};
 use crate::chrome::Chrome;
 use crate::downloads::Downloads;
@@ -63,6 +64,23 @@ pub fn defers_load(have_filter: bool, gave_up: bool, url: &str) -> bool {
     !have_filter && !gave_up && (url.starts_with("https://") || url.starts_with("http://"))
 }
 
+/// Where a tab goes once the site its blocked page is about was unblocked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume {
+    Back,
+    Load(String),
+}
+
+/// Back where the person came from if they can go back, else on to the page they
+/// were stopped at (if known), else the new tab page.
+pub fn resume(can_go_back: bool, attempted: Option<&str>) -> Resume {
+    if can_go_back {
+        Resume::Back
+    } else {
+        Resume::Load(attempted.unwrap_or(NEW_TAB).to_string())
+    }
+}
+
 /// The site of a URL, or "" when it has no host.
 fn site_of_url(url: &str) -> String {
     host_of(url).map(|h| site_of(&h)).unwrap_or_default()
@@ -79,6 +97,40 @@ struct View {
     blocked: RefCell<Vec<(String, usize)>>,
     /// A web page to load once the content filter is ready.
     pending: RefCell<Option<String>>,
+    /// The last address on a blocked site this view was stopped at.
+    attempted: RefCell<Option<String>>,
+    /// Where to go once the filters no longer block the site just unblocked.
+    resume: RefCell<Option<Resume>>,
+    /// The blocked page is about to load (a stop can be reported twice).
+    showing: Cell<bool>,
+}
+
+/// Answers a view's `decide-policy` about blocked sites for its window.
+struct WindowGuard(Weak<BrowserWindow>);
+
+impl web::Guard for WindowGuard {
+    fn check(&self, web: &WebView, uri: &str) -> Option<(String, bool)> {
+        let w = self.0.upgrade()?;
+        let site = w.app.blocked_site(uri)?;
+        // The view has the lists' filter, or the blocked sites' own one.
+        let filtered =
+            w.view_of(web).is_some_and(|v| v.filtered.get()) || w.app.block_filter().is_some();
+        let covered = filtered && w.app.covers(&site);
+        Some((site, covered))
+    }
+
+    fn stopped(&self, web: &WebView, uri: &str, site: &str) {
+        if let Some(w) = self.0.upgrade() {
+            w.show_blocked(web, uri, site);
+        }
+    }
+
+    fn unblock(&self, site: &str) {
+        if let Some(w) = self.0.upgrade() {
+            w.debug(&format!("unblock {site}"));
+            w.app.set_blocked(site, false);
+        }
+    }
 }
 
 pub struct BrowserWindow {
@@ -318,13 +370,22 @@ impl BrowserWindow {
 
     fn add_view(&self, id: TabId, related: Option<&WebView>) -> WebView {
         let filter = self.app.filter();
-        let web = web::new_view(&self.app.sessions, self.private, filter.as_ref(), related);
+        let web = web::new_view(
+            &self.app.sessions,
+            self.private,
+            filter.as_ref(),
+            related,
+            self.guard(),
+        );
         let view = Rc::new(View {
             web: web.clone(),
             filtered: Cell::new(filter.is_some()),
             resources: RefCell::new(Vec::new()),
             blocked: RefCell::new(Vec::new()),
             pending: RefCell::new(None),
+            attempted: RefCell::new(None),
+            resume: RefCell::new(None),
+            showing: Cell::new(false),
         });
         self.connect_view(id, &view);
         self.stack.add_child(&web);
@@ -335,8 +396,101 @@ impl BrowserWindow {
         web
     }
 
+    /// What a view's `decide-policy` asks about blocked sites.
+    fn guard(&self) -> Box<dyn web::Guard> {
+        Box::new(WindowGuard(self.me.clone()))
+    }
+
+    fn view_of(&self, web: &WebView) -> Option<Rc<View>> {
+        self.views
+            .borrow()
+            .values()
+            .find(|v| &v.web == web)
+            .cloned()
+    }
+
+    /// Shows the blocked page for `site` in `web` in place of `uri` (WebKit is
+    /// left to finish the navigation it was deciding on first).
+    fn show_blocked(&self, web: &WebView, uri: &str, site: &str) {
+        let Some(v) = self.view_of(web) else { return };
+        *v.attempted.borrow_mut() = Some(uri.to_string());
+        self.debug(&format!("stopped {uri}"));
+        let page = blocked_page::url(site);
+        if web.uri().is_some_and(|u| u == page) || v.showing.replace(true) {
+            return;
+        }
+        let view = Rc::downgrade(&v);
+        glib::idle_add_local_once(move || {
+            if let Some(v) = view.upgrade() {
+                v.showing.set(false);
+                v.web.load_uri(&page);
+            }
+        });
+    }
+
+    /// The person blocked or unblocked `site`: tabs on it show the blocked page;
+    /// tabs showing its blocked page go on once the filters are rebuilt.
+    pub fn blocks_changed(&self, site: &str, blocked: bool) {
+        for view in self.views.borrow().values() {
+            let uri = view.web.uri().map(|u| u.to_string()).unwrap_or_default();
+            if blocked {
+                if self.app.blocked_site(&uri).as_deref() == Some(site) {
+                    self.show_blocked(&view.web, &uri, site);
+                }
+            } else if blocked_page::page_site(&uri).as_deref() == Some(site) {
+                let next = resume(view.web.can_go_back(), view.attempted.borrow().as_deref());
+                *view.resume.borrow_mut() = Some(next);
+            }
+        }
+    }
+
+    /// The filters were rebuilt: tabs whose site was unblocked go on.
+    pub fn resume_unblocked(&self) {
+        for view in self.views.borrow().values() {
+            let next = view.resume.borrow_mut().take();
+            match next {
+                Some(Resume::Back) => view.web.go_back(),
+                Some(Resume::Load(url)) => self.load_in(view, &url),
+                None => {}
+            }
+        }
+    }
+
+    /// The site the blocked panel is about: the current tab's, or the one its
+    /// blocked page stopped (none for SafNet's other pages).
+    pub fn panel_site(&self) -> String {
+        let url = self.tabs.borrow().current().map(|t| t.url.clone());
+        let url = url.unwrap_or_default();
+        match blocked_page::page_site(&url) {
+            Some(site) => site,
+            None if url.starts_with("safnet:") => String::new(),
+            None => site_of_url(&url),
+        }
+    }
+
+    /// Whether the person blocked `site`.
+    pub fn is_blocked(&self, site: &str) -> bool {
+        self.app.is_blocked(site)
+    }
+
+    /// The blocked sites, sorted.
+    pub fn blocked_sites(&self) -> Vec<String> {
+        self.app.blocked_sites()
+    }
+
+    /// Blocks or unblocks `site` (in the app's list, for every window).
+    pub fn set_blocked(&self, site: &str, blocked: bool) {
+        self.app.set_blocked(site, blocked);
+    }
+
     /// Loads `url` in `view`, or keeps it for when the content filter is ready.
     fn load_in(&self, view: &View, url: &str) {
+        if let Some(site) = self.app.blocked_site(url) {
+            view.pending.borrow_mut().take();
+            *view.attempted.borrow_mut() = Some(url.to_string());
+            view.web.load_uri(&blocked_page::url(&site));
+            return;
+        }
         if defers_load(
             self.app.filter().is_some(),
             self.app.gave_up_on_filter(),
@@ -445,6 +599,18 @@ impl BrowserWindow {
             }
         });
         let me = self.me.clone();
+        web.connect_load_failed(move |web, _, failing, error| {
+            // The content filter stopped the page's own load (a redirect, a script
+            // sending it on): the blocked page instead of WebKit's error page.
+            let Some(w) = me.upgrade() else { return false };
+            let Some(site) = w.app.blocked_site(failing) else {
+                return false;
+            };
+            w.debug(&format!("load of {failing} failed: {error}"));
+            w.show_blocked(web, failing, &site);
+            true
+        });
+        let me = self.me.clone();
         web.connect_create(move |web, action| {
             let w = me.upgrade()?;
             let uri = action
@@ -452,6 +618,11 @@ impl BrowserWindow {
                 .and_then(|r| r.uri())
                 .map(|u| u.to_string())
                 .unwrap_or_default();
+            // A new window to a blocked site: nothing opens.
+            if w.app.blocked_site(&uri).is_some() {
+                w.debug(&format!("no window for {uri}"));
+                return None;
+            }
             Some(w.open_tab(&uri, true, Some(web)).upcast())
         });
         let me = self.me.clone();
@@ -524,17 +695,27 @@ impl BrowserWindow {
         }
         self.chrome.refresh();
         self.debug(&format!("uri {uri}"));
+        // The page itself is heading to a blocked site (only the page's own
+        // address shows here, never a frame's).
+        if let Some(site) = self.app.blocked_site(uri) {
+            self.show_blocked(&view.web, uri, &site);
+        }
     }
 
-    /// Filter on unless the view shows an allowed site; `replace` swaps in a new filter.
+    /// The lists' filter on unless the view shows an allowed site, which gets the
+    /// blocked sites' filter alone; `replace` swaps in new filters.
     fn refilter(&self, view: &View, replace: bool) {
         let Some(filter) = self.app.filter() else {
             return;
         };
         let url = view.web.uri().map(|u| u.to_string()).unwrap_or_default();
         let want = !self.allowed_sites().contains(&site_of_url(&url));
-        if want != view.filtered.get() || (want && replace) {
-            web::set_filter(&view.web, want.then_some(&filter));
+        if want != view.filtered.get() || replace {
+            let blocks = self.app.block_filter();
+            web::set_filter(
+                &view.web,
+                if want { Some(&filter) } else { blocks.as_ref() },
+            );
             view.filtered.set(want);
         }
     }
@@ -719,6 +900,16 @@ mod tests {
         assert!(!defers_load(true, false, "https://a.org/"));
         // after the safety timeout everything loads
         assert!(!defers_load(false, true, "https://a.org/"));
+    }
+
+    #[test]
+    fn unblocking_goes_back_or_on() {
+        assert_eq!(resume(true, Some("https://x.com/a")), Resume::Back);
+        assert_eq!(
+            resume(false, Some("https://x.com/a")),
+            Resume::Load("https://x.com/a".into())
+        );
+        assert_eq!(resume(false, None), Resume::Load(NEW_TAB.into()));
     }
 
     #[test]

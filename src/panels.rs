@@ -3,6 +3,7 @@
 //! downloads and the first-run default browser question.
 
 use crate::downloads::{self, Download, RowAction};
+use crate::site::site_of_input;
 
 /// What a panel button asks the window to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +12,10 @@ pub enum PanelAction {
     Allow(bool),
     /// Keep (true) or stop keeping (false) the current site's sign-in.
     Keep(bool),
+    /// Block (true) or unblock (false) this site.
+    Block(String, bool),
+    /// Show the blocked sites list.
+    BlockedSites,
     /// Show the search engine choice.
     SearchMenu,
     /// Set the `search` pref to this value.
@@ -37,17 +42,21 @@ pub const CONFIRM_QUESTION: &str = "Forget all history and sign-ins?";
 pub const DEFAULT_QUESTION: &str = "Make SafNet your default browser?";
 pub const DEFAULT_FAILED: &str = "Couldn't make SafNet the default browser.";
 
-/// The blocked panel's buttons for the current `site` ("" for none).
-/// Private windows keep no sign-ins, so they get no keep buttons.
+/// The blocked panel's buttons for the current `site` ("" for none); a `blocked`
+/// site only offers to unblock it. Private windows keep no sign-ins, so they get
+/// no keep buttons.
 pub fn blocked_actions(
     site: &str,
     allowed: bool,
     kept: bool,
     private: bool,
+    blocked: bool,
 ) -> Vec<(&'static str, PanelAction)> {
     use PanelAction::*;
     let mut v = Vec::new();
-    if !site.is_empty() {
+    if blocked && !site.is_empty() {
+        v.push(("Unblock this site", Block(site.to_string(), false)));
+    } else if !site.is_empty() {
         v.push(if allowed {
             ("Block on this site again", Allow(false))
         } else {
@@ -60,7 +69,9 @@ pub fn blocked_actions(
                 ("Keep me signed in here", Keep(true))
             });
         }
+        v.push(("Block this site", Block(site.to_string(), true)));
     }
+    v.push(("Blocked sites…", BlockedSites));
     v.push(("Search engine…", SearchMenu));
     v.push(("Forget everything…", Forget));
     v
@@ -152,6 +163,55 @@ pub fn blocked(
     for (text, act) in actions {
         b.append(&button(text, act, &on));
     }
+    b.upcast()
+}
+
+/// How tall the blocked sites list grows before it scrolls.
+const SITES_HEIGHT: i32 = 240;
+
+/// The blocked sites, each with an unblock (×) button, and a field to block one.
+pub fn blocked_sites(sites: &[String], on: OnAction) -> gtk::Widget {
+    let b = list();
+    b.append(&label("Blocked sites", "heading"));
+    let rows = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    if sites.is_empty() {
+        rows.append(&label("No sites blocked", "row"));
+    }
+    for site in sites {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("row");
+        let name = label(site, "");
+        name.set_hexpand(true);
+        row.append(&name);
+        let remove = button("×", PanelAction::Block(site.clone(), false), &on);
+        remove.set_tooltip_text(Some("Unblock"));
+        row.append(&remove);
+        rows.append(&row);
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&rows)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(SITES_HEIGHT)
+        .build();
+    b.append(&scroll);
+    let entry = gtk::Entry::builder()
+        .placeholder_text("Site to block: example.com")
+        .hexpand(true)
+        .build();
+    let block = Rc::new(move |e: &gtk::Entry| match site_of_input(&e.text()) {
+        Some(site) => on(PanelAction::Block(site, true)),
+        None => e.add_css_class("error"),
+    });
+    let go = block.clone();
+    entry.connect_activate(move |e| go(e));
+    let add = gtk::Button::builder().child(&label("Block", "")).build();
+    let e = entry.clone();
+    add.connect_clicked(move |_| block(&e));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.append(&entry);
+    row.append(&add);
+    b.append(&row);
     b.upcast()
 }
 
@@ -281,28 +341,52 @@ mod tests {
 
     #[test]
     fn blocked_buttons_follow_the_site() {
-        let a = blocked_actions("news.com", false, false, false);
+        let a = blocked_actions("news.com", false, false, false, false);
         assert_eq!(
             labels(&a),
             [
                 "Allow this site",
                 "Keep me signed in here",
+                "Block this site",
+                "Blocked sites…",
                 "Search engine…",
                 "Forget everything…"
             ]
         );
         assert_eq!(a[0].1, Allow(true));
         assert_eq!(a[1].1, Keep(true));
-        assert_eq!(a[2].1, SearchMenu);
-        assert_eq!(a[3].1, Forget);
-        let b = blocked_actions("news.com", true, true, false);
+        assert_eq!(a[2].1, Block("news.com".into(), true));
+        assert_eq!(a[3].1, BlockedSites);
+        assert_eq!(a[4].1, SearchMenu);
+        assert_eq!(a[5].1, Forget);
+        let b = blocked_actions("news.com", true, true, false, false);
         assert_eq!(b[0], ("Block on this site again", Allow(false)));
         assert_eq!(b[1], ("Stop keeping me signed in", Keep(false)));
-        let p = blocked_actions("news.com", false, false, true);
+        let p = blocked_actions("news.com", false, false, true, false);
         assert!(!p.iter().any(|(_, a)| matches!(a, Keep(_))));
         assert_eq!(p[0].1, Allow(true));
-        let none = blocked_actions("", false, false, false);
-        assert_eq!(labels(&none), ["Search engine…", "Forget everything…"]);
+        assert!(p.contains(&("Block this site", Block("news.com".into(), true))));
+        let none = blocked_actions("", false, false, false, false);
+        assert_eq!(
+            labels(&none),
+            ["Blocked sites…", "Search engine…", "Forget everything…"]
+        );
+    }
+
+    #[test]
+    fn a_blocked_site_offers_only_unblock() {
+        // Allowing or keeping a site that never loads means nothing.
+        let a = blocked_actions("bad.com", true, true, false, true);
+        assert_eq!(
+            labels(&a),
+            [
+                "Unblock this site",
+                "Blocked sites…",
+                "Search engine…",
+                "Forget everything…"
+            ]
+        );
+        assert_eq!(a[0].1, Block("bad.com".into(), false));
     }
 
     #[test]

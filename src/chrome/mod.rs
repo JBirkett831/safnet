@@ -79,6 +79,8 @@ enum Popup {
     None,
     Suggest,
     Blocked,
+    /// The blocked sites list.
+    BlockedSites,
     Search,
     Confirm,
     Downloads,
@@ -685,7 +687,7 @@ impl Chrome {
 
     fn open_blocked(&self) {
         let Some(w) = self.win() else { return };
-        self.open_blocked_for(&w.current_site());
+        self.open_blocked_for(&w.panel_site());
     }
 
     /// The blocked panel for `site`; its buttons act on that site even if the tab changes.
@@ -694,9 +696,16 @@ impl Chrome {
         self.st().panel_site = site.to_string();
         let allowed = w.allowed_sites().contains(site);
         let kept = w.main_store().kept().contains(site);
-        let actions = panels::blocked_actions(site, allowed, kept, w.private);
+        let blocked = w.is_blocked(site);
+        let actions = panels::blocked_actions(site, allowed, kept, w.private, blocked);
         let widget = panels::blocked(&w.blocked(), actions, self.on_action());
         self.show_popup(Popup::Blocked, widget);
+    }
+
+    fn open_blocked_sites(&self) {
+        let Some(w) = self.win() else { return };
+        let widget = panels::blocked_sites(&w.blocked_sites(), self.on_action());
+        self.show_popup(Popup::BlockedSites, widget);
     }
 
     fn open_search(&self) {
@@ -761,6 +770,15 @@ impl Chrome {
                 w.set_kept(&site, on);
                 self.open_blocked_for(&site);
             }
+            PanelAction::Block(site, on) => {
+                w.set_blocked(&site, on);
+                if self.imp().st.borrow().popup == Popup::BlockedSites {
+                    self.open_blocked_sites();
+                } else {
+                    self.close_popup();
+                }
+            }
+            PanelAction::BlockedSites => self.open_blocked_sites(),
             PanelAction::SearchMenu => self.open_search(),
             PanelAction::Search(pref) => {
                 if let Err(e) = w.main_store().set_pref("search", &pref) {
@@ -858,31 +876,51 @@ impl Chrome {
         }
     }
 
-    /// SAFNET_DEBUG_PANEL=blocked|search|confirm|hover|edit|downloads|default-yes opens
-    /// that (default-yes: answers the first-run question Yes) after 4 s (for screenshots).
-    /// Debug builds only.
+    /// SAFNET_DEBUG_PANEL=blocked|blocked-sites|search|confirm|hover|edit|downloads|default-yes
+    /// opens that (default-yes: answers the first-run question Yes) after 4 s (for
+    /// screenshots); block|unblock act on the panel's site, js runs SAFNET_DEBUG_JS
+    /// in the current page. Several, comma-separated, run 4 s apart. Debug builds only.
     #[cfg(debug_assertions)]
     fn debug_panel(&self) {
-        let Ok(what) = std::env::var("SAFNET_DEBUG_PANEL") else {
+        let Ok(all) = std::env::var("SAFNET_DEBUG_PANEL") else {
             return;
         };
-        let me = self.downgrade();
-        glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
-            let Some(c) = me.upgrade() else { return };
-            match what.as_str() {
-                "blocked" => c.open_blocked(),
-                "search" => c.open_search(),
-                "confirm" => c.confirm_forget(),
-                "edit" => c.edit(),
-                "downloads" => c.open_downloads(),
-                "default-yes" => c.panel_action(PanelAction::MakeDefault(true)),
-                "hover" => {
-                    let cur = c.imp().st.borrow().info.current;
-                    c.set_hovered(cur);
-                }
-                _ => {}
+        for (i, what) in all.split(',').map(str::to_string).enumerate() {
+            let me = self.downgrade();
+            let after = std::time::Duration::from_secs(4 * (i as u64 + 1));
+            glib::timeout_add_local_once(after, move || {
+                let Some(c) = me.upgrade() else { return };
+                c.debug_step(&what);
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_step(&self, what: &str) {
+        let Some(w) = self.win() else { return };
+        match what {
+            "blocked" => self.open_blocked(),
+            "blocked-sites" => self.open_blocked_sites(),
+            "search" => self.open_search(),
+            "confirm" => self.confirm_forget(),
+            "edit" => self.edit(),
+            "downloads" => self.open_downloads(),
+            "default-yes" => self.panel_action(PanelAction::MakeDefault(true)),
+            "block" | "unblock" => {
+                self.panel_action(PanelAction::Block(w.panel_site(), what == "block"))
             }
-        });
+            "js" => {
+                let js = std::env::var("SAFNET_DEBUG_JS").unwrap_or_default();
+                if let Some(web) = w.current_web() {
+                    web.evaluate_javascript(&js, None, None, gtk::gio::Cancellable::NONE, |_| {});
+                }
+            }
+            "hover" => {
+                let cur = self.imp().st.borrow().info.current;
+                self.set_hovered(cur);
+            }
+            _ => {}
+        }
     }
 
     // -- layout and drawing --

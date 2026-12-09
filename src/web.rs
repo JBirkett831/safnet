@@ -13,6 +13,7 @@ use webkit6::{
     WebView,
 };
 
+use crate::blocked_page;
 use crate::newtab;
 use crate::store::Store;
 
@@ -20,6 +21,8 @@ use crate::privacy::ThirdParty;
 
 /// Identifier of the compiled EasyList + EasyPrivacy filter in the filter store.
 pub const FILTER_ID: &str = "safnet-lists";
+/// Identifier of the filter with only the blocked sites' rules (for allowed sites).
+pub const BLOCKS_ID: &str = "safnet-blocks";
 /// Our scripts run in their own JS world, so pages can't call our message handlers.
 const WORLD: &str = "safnet";
 const SIGNIN_JS: &str = include_str!("../data/signin.js");
@@ -57,8 +60,9 @@ impl Sessions {
     }
 }
 
-/// Serves safnet://newtab (the new tab page, with `store`'s bookmarks) to every
-/// view: all of them use the default web context, whichever session they're in.
+/// Serves safnet://newtab (the new tab page, with `store`'s bookmarks) and
+/// safnet://blocked to every view: all of them use the default web context,
+/// whichever session they're in.
 pub fn register_newtab(store: Rc<Store>) {
     let Some(context) = WebContext::default() else {
         return;
@@ -69,8 +73,13 @@ pub fn register_newtab(store: Rc<Store>) {
     }
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
-        if uri.trim_end_matches('/') == "safnet://newtab" {
-            let page = glib::Bytes::from_owned(newtab::html(&store.bookmarks()).into_bytes());
+        let page = if uri.trim_end_matches('/') == "safnet://newtab" {
+            Some(newtab::html(&store.bookmarks()))
+        } else {
+            blocked_page::page_site(&uri).map(|site| blocked_page::html(&site))
+        };
+        if let Some(page) = page {
+            let page = glib::Bytes::from_owned(page.into_bytes());
             let len = page.len() as i64;
             let stream = gio::MemoryInputStream::from_bytes(&page);
             req.finish(&stream, len, Some("text/html"));
@@ -116,6 +125,48 @@ fn settings() -> Settings {
     s
 }
 
+/// What `decide-policy` asks the view's window about blocked sites.
+pub trait Guard {
+    /// The blocked site `uri` belongs to, if any, and whether the view's filter
+    /// already has that site's rules.
+    fn check(&self, view: &WebView, uri: &str) -> Option<(String, bool)>;
+    /// A navigation to `uri` on the blocked `site` was stopped: show the blocked page.
+    fn stopped(&self, view: &WebView, uri: &str, site: &str);
+    /// The blocked page's Unblock button was clicked for `site`.
+    fn unblock(&self, site: &str);
+}
+
+/// What happens to a navigation to a blocked site.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Let it go: the content filter stops it (a failed page load shows the blocked page).
+    Pass,
+    /// Stop it quietly.
+    Ignore,
+    /// Stop it and show the blocked page in the view.
+    Show,
+}
+
+/// WebKit doesn't say whether a navigation is the page's or a frame's, so a
+/// frame must never be answered by replacing the page. It is surely the `page`'s
+/// when the view already shows the target (a typed address, or the page's own
+/// server redirect). Otherwise, once the filter has the site it tells them apart
+/// (only the page's own load fails); until then only a click shows the blocked
+/// page. New windows to a blocked site never open.
+pub fn stop(new_window: bool, page: bool, covered: bool, gesture: bool) -> Stop {
+    if new_window {
+        Stop::Ignore
+    } else if page {
+        Stop::Show
+    } else if covered {
+        Stop::Pass
+    } else if gesture {
+        Stop::Show
+    } else {
+        Stop::Ignore
+    }
+}
+
 /// A web view in the right session, with the filter (if compiled yet) and our scripts.
 /// `related` is the opener for views a page asks for (target=_blank, window.open).
 pub fn new_view(
@@ -123,6 +174,7 @@ pub fn new_view(
     private: bool,
     filter: Option<&UserContentFilter>,
     related: Option<&WebView>,
+    guard: Box<dyn Guard>,
 ) -> WebView {
     let content = UserContentManager::new();
     if let Some(filter) = filter {
@@ -153,7 +205,9 @@ pub fn new_view(
         Some(opener) => builder.related_view(opener).build(),
         None => builder.network_session(sessions.get(private)).build(),
     };
-    view.connect_decide_policy(decide_policy);
+    view.connect_decide_policy(move |view, decision, kind| {
+        decide_policy(view, decision, kind, guard.as_ref())
+    });
     view
 }
 
@@ -182,8 +236,14 @@ pub fn opens_outside(uri: &str) -> bool {
 }
 
 /// Pages the view can't show are downloaded (WebKit would drop them); links
-/// the person clicked to other schemes open in their app.
-fn decide_policy(_: &WebView, decision: &PolicyDecision, kind: PolicyDecisionType) -> bool {
+/// the person clicked to other schemes open in their app; blocked sites are
+/// stopped (see [`stop`]) and the blocked page's Unblock is answered.
+fn decide_policy(
+    view: &WebView,
+    decision: &PolicyDecision,
+    kind: PolicyDecisionType,
+    guard: &dyn Guard,
+) -> bool {
     match kind {
         PolicyDecisionType::Response => {
             let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
@@ -213,6 +273,29 @@ fn decide_policy(_: &WebView, decision: &PolicyDecision, kind: PolicyDecisionTyp
                 .and_then(|r| r.uri())
                 .map(|u| u.to_string())
                 .unwrap_or_default();
+            let from = view.uri();
+            if let Some(site) = blocked_page::unblock_target(&uri, from.as_deref()) {
+                decision.ignore();
+                guard.unblock(&site);
+                return true;
+            }
+            if let Some((site, covered)) = guard.check(view, &uri) {
+                let new_window = kind == PolicyDecisionType::NewWindowAction;
+                let page = from.as_deref() == Some(uri.as_str());
+                let what = stop(new_window, page, covered, action.is_user_gesture());
+                if crate::app::debugging() {
+                    eprintln!("safnet: {kind:?} to blocked {uri}: {what:?}");
+                }
+                match what {
+                    Stop::Pass => return false,
+                    Stop::Ignore => decision.ignore(),
+                    Stop::Show => {
+                        decision.ignore();
+                        guard.stopped(view, &uri, &site);
+                    }
+                }
+                return true;
+            }
             if !opens_outside(&uri) {
                 return false;
             }
@@ -237,10 +320,11 @@ pub fn on_message(view: &WebView, name: &str, f: impl Fn(&str) + 'static) {
     }
 }
 
-/// Puts the filter on (`Some`) or takes it off (`None`) a view.
+/// Puts `filter` on a view in place of the ones it had (`None`: no filter).
 pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
     if let Some(content) = view.user_content_manager() {
         content.remove_filter_by_id(FILTER_ID);
+        content.remove_filter_by_id(BLOCKS_ID);
         if let Some(filter) = filter {
             content.add_filter(filter);
         }
@@ -250,6 +334,26 @@ pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_navigations_to_blocked_sites() {
+        // New windows never open.
+        for (page, covered, gesture) in [(false, false, false), (true, true, true)] {
+            assert_eq!(stop(true, page, covered, gesture), Stop::Ignore);
+        }
+        // Surely the page's own load (typed, or its redirect): the blocked page,
+        // even though the filter would stop it (a redirect it only blanks).
+        assert_eq!(stop(false, true, true, false), Stop::Show);
+        assert_eq!(stop(false, true, false, false), Stop::Show);
+        // The compiled filter has the site: let it stop the load (frames quietly,
+        // the page with a load failure that shows the blocked page).
+        assert_eq!(stop(false, false, true, false), Stop::Pass);
+        assert_eq!(stop(false, false, true, true), Stop::Pass);
+        // Not compiled in yet: a click is the page's own link; anything else may
+        // be a frame, which must not replace the page.
+        assert_eq!(stop(false, false, false, true), Stop::Show);
+        assert_eq!(stop(false, false, false, false), Stop::Ignore);
+    }
 
     #[test]
     fn other_schemes_open_outside() {

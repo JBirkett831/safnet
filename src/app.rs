@@ -15,7 +15,7 @@ use crate::chrome::Chrome;
 use crate::downloads::Downloads;
 use crate::privacy::{ThirdParty, cookie_policy, to_forget};
 use crate::store::Store;
-use crate::web::{self, FILTER_ID, Sessions};
+use crate::web::{self, BLOCKS_ID, FILTER_ID, Sessions};
 use crate::window::BrowserWindow;
 
 const APP_ID: &str = "org.safyre.SafNet";
@@ -71,6 +71,21 @@ pub fn list_hash(lists: &[&str]) -> String {
         list.bytes().for_each(&mut eat);
     }
     format!("{h:016x}")
+}
+
+/// The fingerprint of the filter built from `lists` and the `blocked` sites.
+pub fn filter_hash(lists: &[&str], blocked: &[String]) -> String {
+    let mut sites: Vec<&str> = blocked.iter().map(String::as_str).collect();
+    sites.sort_unstable();
+    sites.dedup();
+    let sites = sites.join("\n");
+    let mut refs = lists.to_vec();
+    refs.push(blocking::PING_RULE);
+    // No blocked sites: the same hash as before sites could be blocked.
+    if !sites.is_empty() {
+        refs.push(&sites);
+    }
+    list_hash(&refs)
 }
 
 /// Cookie policies for the [normal, private] sessions: the active window's session follows
@@ -158,6 +173,12 @@ pub struct App {
     lists: PathBuf,
     filters: UserContentFilterStore,
     filter: RefCell<Option<UserContentFilter>>,
+    /// The blocked sites' rules alone, for views on allowed sites (None: no sites).
+    block_filter: RefCell<Option<UserContentFilter>>,
+    /// The blocked sites (the store's list, kept in memory for every navigation).
+    blocked: RefCell<HashSet<String>>,
+    /// The blocked sites the compiled filters have rules for.
+    covered: RefCell<HashSet<String>>,
     compiling: Cell<bool>,
     compile_again: Cell<bool>,
     matcher: RefCell<Option<Rc<Matcher>>>,
@@ -198,6 +219,7 @@ impl App {
         downloads.watch(&sessions.private, true);
         let store = Rc::new(store);
         web::register_newtab(store.clone());
+        let blocked = RefCell::new(store.blocked());
         Rc::new(App {
             gtk: gtk_app.clone(),
             sessions,
@@ -208,6 +230,9 @@ impl App {
             lists: data.join("lists"),
             filters: UserContentFilterStore::new(&filters.to_string_lossy()),
             filter: RefCell::new(None),
+            block_filter: RefCell::new(None),
+            blocked,
+            covered: RefCell::new(HashSet::new()),
             compiling: Cell::new(false),
             compile_again: Cell::new(false),
             matcher: RefCell::new(None),
@@ -492,7 +517,52 @@ impl App {
         None
     }
 
-    /// Recompiles the WebKit filter when the list text changed (or none is stored).
+    /// The site of `uri` if the person blocked it.
+    pub fn blocked_site(&self, uri: &str) -> Option<String> {
+        blocking::blocked_target(uri, &self.blocked.borrow())
+    }
+
+    /// Whether the person blocked `site`.
+    pub fn is_blocked(&self, site: &str) -> bool {
+        self.blocked.borrow().contains(site)
+    }
+
+    /// The blocked sites, sorted.
+    pub fn blocked_sites(&self) -> Vec<String> {
+        let mut sites: Vec<String> = self.blocked.borrow().iter().cloned().collect();
+        sites.sort();
+        sites
+    }
+
+    /// Whether the compiled filters already have the blocked `site`'s rules.
+    pub fn covers(&self, site: &str) -> bool {
+        self.covered.borrow().contains(site)
+    }
+
+    /// The filter with only the blocked sites' rules, for views on allowed sites.
+    pub fn block_filter(&self) -> Option<UserContentFilter> {
+        self.block_filter.borrow().clone()
+    }
+
+    /// Blocks (or unblocks) a site for every window, private ones included: at
+    /// once for navigation, and in the filters once they are rebuilt.
+    pub fn set_blocked(self: &Rc<Self>, site: &str, blocked: bool) {
+        if let Err(e) = self.store.block(site, blocked) {
+            eprintln!("safnet: blocking {site}: {e}");
+        }
+        if blocked {
+            self.blocked.borrow_mut().insert(site.to_string());
+        } else {
+            self.blocked.borrow_mut().remove(site);
+        }
+        for w in self.windows.borrow().iter() {
+            w.blocks_changed(site, blocked);
+        }
+        self.refresh_filter();
+    }
+
+    /// Recompiles the WebKit filter when the list text or the blocked sites changed
+    /// (or none is stored), and the blocked sites' own filter.
     fn refresh_filter(self: &Rc<Self>) {
         if self.compiling.replace(true) {
             self.compile_again.set(true);
@@ -500,52 +570,97 @@ impl App {
         }
         let app = self.clone();
         let dir = self.lists.clone();
+        let blocked = self.blocked_sites();
         let old = self.store.pref("filter_hash");
         let have = self.filter.borrow().is_some();
         glib::spawn_future_local(async move {
+            let sites = blocked.clone();
             let job = gio::spawn_blocking(move || {
                 let lists = Lists { dir }.current();
-                let mut refs: Vec<&str> = lists.iter().map(String::as_str).collect();
-                refs.push(blocking::PING_RULE);
-                let hash = list_hash(&refs);
-                refs.pop();
+                let refs: Vec<&str> = lists.iter().map(String::as_str).collect();
+                let hash = filter_hash(&refs, &sites);
                 if have && old.as_deref() == Some(hash.as_str()) {
                     return None;
                 }
-                let json = blocking::webkit_filter(&refs);
+                let json = blocking::webkit_filter_with(&refs, &sites);
                 Some(json.map(|json| (hash, json)))
             });
+            // Whether the filter now matches `blocked`.
+            let (mut current, mut changed) = (have, false);
             match job.await {
-                Ok(Some(Ok((hash, json)))) => app.save_filter(hash, json),
+                Ok(Some(Ok((hash, json)))) => {
+                    current = app.save_filter(hash, json).await;
+                    changed = current;
+                }
                 Ok(Some(Err(e))) => {
                     eprintln!("safnet: converting the lists: {e}");
-                    app.compiled();
+                    current = false;
                 }
-                _ => app.compiled(),
+                Ok(None) => {}
+                Err(_) => current = false,
             }
+            match app.save_blocks(&blocked).await {
+                Some(c) => changed |= c,
+                None => current = false,
+            }
+            *app.covered.borrow_mut() = if current {
+                blocked.into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            if changed {
+                for w in app.windows.borrow().iter() {
+                    w.filter_changed();
+                }
+            }
+            app.compiled();
         });
     }
 
-    fn save_filter(self: &Rc<Self>, hash: String, json: String) {
-        let app = self.clone();
+    /// Compiles and keeps the lists' filter; true when it worked.
+    async fn save_filter(&self, hash: String, json: String) -> bool {
         let bytes = glib::Bytes::from_owned(json.into_bytes());
-        self.filters
-            .save(FILTER_ID, &bytes, gio::Cancellable::NONE, move |r| {
-                match r {
-                    Ok(f) => {
-                        *app.filter.borrow_mut() = Some(f);
-                        app.set_pref("filter_hash", &hash);
-                        if debugging() {
-                            eprintln!("safnet: filter ready");
-                        }
-                        for w in app.windows.borrow().iter() {
-                            w.filter_changed();
-                        }
-                    }
-                    Err(e) => eprintln!("safnet: compiling the filter: {e}"),
+        match self.filters.save_future(FILTER_ID, &bytes).await {
+            Ok(f) => {
+                *self.filter.borrow_mut() = Some(f);
+                self.set_pref("filter_hash", &hash);
+                if debugging() {
+                    eprintln!("safnet: filter ready");
                 }
-                app.compiled();
-            });
+                true
+            }
+            Err(e) => {
+                eprintln!("safnet: compiling the filter: {e}");
+                false
+            }
+        }
+    }
+
+    /// Compiles the blocked sites' own filter (none for no sites): whether it
+    /// changed, or None when it failed.
+    async fn save_blocks(&self, sites: &[String]) -> Option<bool> {
+        if sites.is_empty() {
+            return Some(self.block_filter.borrow_mut().take().is_some());
+        }
+        let rules: Vec<serde_json::Value> = sites
+            .iter()
+            .flat_map(|s| blocking::site_block_rules(s))
+            .collect();
+        let json = serde_json::Value::Array(rules).to_string();
+        let bytes = glib::Bytes::from_owned(json.into_bytes());
+        match self.filters.save_future(BLOCKS_ID, &bytes).await {
+            Ok(f) => {
+                *self.block_filter.borrow_mut() = Some(f);
+                if debugging() {
+                    eprintln!("safnet: block filter ready ({} sites)", sites.len());
+                }
+                Some(true)
+            }
+            Err(e) => {
+                eprintln!("safnet: compiling the blocked sites: {e}");
+                None
+            }
+        }
     }
 
     fn compiled(self: &Rc<Self>) {
@@ -555,6 +670,9 @@ impl App {
         } else {
             // No filter came of it: don't keep pages waiting.
             self.give_up_on_filter();
+            for w in self.windows.borrow().iter() {
+                w.resume_unblocked();
+            }
         }
     }
 
@@ -777,6 +895,22 @@ mod tests {
         assert_eq!(
             MAKE_DEFAULT.join(" "),
             "xdg-settings set default-web-browser safnet.desktop"
+        );
+    }
+
+    #[test]
+    fn filter_hash_covers_the_block_list() {
+        let lists = ["one", "two"];
+        let none = filter_hash(&lists, &[]);
+        assert_eq!(none, filter_hash(&lists, &[]));
+        let a = filter_hash(&lists, &s(&["a.com"]));
+        assert_ne!(none, a);
+        assert_ne!(a, filter_hash(&lists, &s(&["a.com", "b.com"])));
+        assert_ne!(a, filter_hash(&["one", "twO"], &s(&["a.com"])));
+        // the same sites in another order make the same filter
+        assert_eq!(
+            filter_hash(&lists, &s(&["b.com", "a.com"])),
+            filter_hash(&lists, &s(&["a.com", "b.com"]))
         );
     }
 
