@@ -88,19 +88,53 @@ pub fn bead(list: &[Download], private: bool) -> Option<f64> {
     }
 }
 
-/// A file name from the page's suggestion: no folders, no control characters.
+/// Saved names are cut to this many bytes.
+const NAME_MAX_BYTES: usize = 200;
+
+/// Direction marks, embeddings, overrides and isolates: they can make
+/// "x\u{202e}fdp.exe" look like "xexe.pdf".
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A file name from the page's suggestion: no folders, no control or bidi
+/// characters, at most NAME_MAX_BYTES (keeping the extension).
 pub fn safe_name(suggested: &str) -> String {
     let last = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = last
         .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let clean = clean.trim().trim_start_matches('.');
     if clean.is_empty() {
         "download".into()
     } else {
-        clean.to_string()
+        cut_name(clean)
     }
+}
+
+fn cut_name(name: &str) -> String {
+    if name.len() <= NAME_MAX_BYTES {
+        return name.to_string();
+    }
+    let ext = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => {
+            &name[stem.len()..]
+        }
+        _ => "",
+    };
+    let stem = &name[..name.len() - ext.len()];
+    let mut end = NAME_MAX_BYTES - ext.len();
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ext}", &stem[..end])
 }
 
 /// The session's downloads (each with an id) and the WebKit jobs of listed ones.
@@ -424,5 +458,27 @@ mod tests {
         assert_eq!(safe_name("  "), "download");
         assert_eq!(safe_name(".."), "download");
         assert_eq!(safe_name(".hidden"), "hidden");
+    }
+
+    #[test]
+    fn bidi_controls_cannot_disguise_a_name() {
+        assert_eq!(safe_name("invoice\u{202e}fdp.exe"), "invoice_fdp.exe");
+        assert_eq!(
+            safe_name("a\u{200e}b\u{200f}c\u{202a}\u{202d}\u{2066}\u{2069}.txt"),
+            "a_b_c____.txt"
+        );
+    }
+
+    #[test]
+    fn long_names_cut_keeping_the_extension() {
+        let long = format!("{}.pdf", "é".repeat(150));
+        let cut = safe_name(&long);
+        assert!(cut.len() <= 200, "{}", cut.len());
+        assert!(cut.ends_with("é.pdf"));
+        assert_eq!(cut, format!("{}.pdf", "é".repeat(98)));
+        // no usable extension: just cut
+        let plain = "x".repeat(300);
+        assert_eq!(safe_name(&plain), "x".repeat(200));
+        assert_eq!(safe_name("short.txt"), "short.txt");
     }
 }

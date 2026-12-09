@@ -123,6 +123,8 @@ struct State {
     download: Option<f64>,
     /// The current tab whose bead was last scrolled into view.
     followed: Option<usize>,
+    /// The site the blocked panel was opened for.
+    panel_site: String,
 }
 
 mod imp {
@@ -653,7 +655,15 @@ impl Chrome {
 
     fn close_popup(&self) {
         if let Some(old) = self.imp().popup.take() {
+            // The keyboard was in the panel: give it back to the page.
+            let focused = self
+                .root()
+                .and_then(|r| r.focus())
+                .is_some_and(|f| f == old || f.is_ancestor(&old));
             old.unparent();
+            if focused && let Some(w) = self.win() {
+                w.focus_page();
+            }
         }
         {
             let mut st = self.st();
@@ -675,10 +685,16 @@ impl Chrome {
 
     fn open_blocked(&self) {
         let Some(w) = self.win() else { return };
-        let site = w.current_site();
-        let allowed = w.allowed_sites().contains(&site);
-        let kept = w.main_store().kept().contains(&site);
-        let actions = panels::blocked_actions(&site, allowed, kept, w.private);
+        self.open_blocked_for(&w.current_site());
+    }
+
+    /// The blocked panel for `site`; its buttons act on that site even if the tab changes.
+    fn open_blocked_for(&self, site: &str) {
+        let Some(w) = self.win() else { return };
+        self.st().panel_site = site.to_string();
+        let allowed = w.allowed_sites().contains(site);
+        let kept = w.main_store().kept().contains(site);
+        let actions = panels::blocked_actions(site, allowed, kept, w.private);
         let widget = panels::blocked(&w.blocked(), actions, self.on_action());
         self.show_popup(Popup::Blocked, widget);
     }
@@ -735,7 +751,7 @@ impl Chrome {
 
     fn panel_action(&self, a: PanelAction) {
         let Some(w) = self.win() else { return };
-        let site = w.current_site();
+        let site = self.imp().st.borrow().panel_site.clone();
         match a {
             PanelAction::Allow(on) => {
                 w.set_allowed(&site, on);
@@ -743,7 +759,7 @@ impl Chrome {
             }
             PanelAction::Keep(on) => {
                 w.set_kept(&site, on);
-                self.open_blocked();
+                self.open_blocked_for(&site);
             }
             PanelAction::SearchMenu => self.open_search(),
             PanelAction::Search(pref) => {

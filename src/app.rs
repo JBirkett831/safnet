@@ -19,13 +19,6 @@ use crate::web::{self, FILTER_ID, Sessions};
 use crate::window::BrowserWindow;
 
 const APP_ID: &str = "org.safyre.SafNet";
-const LIST_URLS: [(&str, &str); 2] = [
-    ("easylist", "https://easylist.to/easylist/easylist.txt"),
-    (
-        "easyprivacy",
-        "https://easylist.to/easylist/easyprivacy.txt",
-    ),
-];
 /// What "Yes" to "Make SafNet your default browser?" runs.
 pub const MAKE_DEFAULT: [&str; 4] = [
     "xdg-settings",
@@ -33,6 +26,8 @@ pub const MAKE_DEFAULT: [&str; 4] = [
     "default-web-browser",
     "safnet.desktop",
 ];
+/// How often a running browser checks whether the lists are due.
+const LIST_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long web pages wait for the first filter before loading without it.
 const FILTER_WAIT: Duration = Duration::from_secs(15);
 /// How long quitting waits for the website data cleanup.
@@ -154,6 +149,8 @@ pub struct App {
     pub sessions: Sessions,
     /// The normal (on-disk) store; private windows have their own in memory.
     pub store: Rc<Store>,
+    /// False when the store couldn't be opened: without the kept list, no cleanup runs.
+    on_disk: bool,
     /// This session's downloads (never saved).
     pub downloads: Rc<Downloads>,
     /// The first-run question was shown in this run.
@@ -170,6 +167,8 @@ pub struct App {
     /// Launches waiting for startup (stored filter, interrupted cleanup).
     queued: RefCell<Option<Vec<Launch>>>,
     cleaning: Cell<bool>,
+    /// A list download is under way.
+    fetching: Cell<bool>,
     /// Web pages are waiting for the filter (its timeout is set).
     filter_wait: Cell<bool>,
     /// The filter didn't come in time (or failed): pages load without it.
@@ -182,10 +181,16 @@ impl App {
     fn new(gtk_app: &gtk::Application) -> Rc<App> {
         let data = glib::user_data_dir().join("safnet");
         let cache = glib::user_cache_dir().join("safnet");
-        let store = Store::open(&data.join("safnet.sqlite")).unwrap_or_else(|e| {
-            eprintln!("safnet: can't open the store ({e}); nothing will be saved");
-            Store::memory()
-        });
+        let (store, on_disk) = match Store::open(&data.join("safnet.sqlite")) {
+            Ok(store) => (store, true),
+            Err(e) => {
+                eprintln!(
+                    "safnet: can't open the store ({e}); nothing will be saved, and website \
+                     data is left alone this run so kept sign-ins aren't lost"
+                );
+                (Store::memory(), false)
+            }
+        };
         let filters = cache.join("filters");
         let sessions = Sessions::new(&data, &cache);
         let downloads = Downloads::new();
@@ -197,6 +202,7 @@ impl App {
             gtk: gtk_app.clone(),
             sessions,
             store,
+            on_disk,
             downloads,
             asked_default: Cell::new(false),
             lists: data.join("lists"),
@@ -210,6 +216,7 @@ impl App {
             next_number: Cell::new(0),
             queued: RefCell::new(Some(Vec::new())),
             cleaning: Cell::new(false),
+            fetching: Cell::new(false),
             filter_wait: Cell::new(false),
             filter_gave_up: Cell::new(false),
             download_hold: RefCell::new(None),
@@ -265,7 +272,7 @@ impl App {
                 }
                 filter_done();
             });
-        if self.store.pref("cleanup_pending").as_deref() == Some("1") {
+        if self.on_disk && self.store.pref("cleanup_pending").as_deref() == Some("1") {
             self.cleanup(move || done());
         } else {
             done();
@@ -278,15 +285,27 @@ impl App {
             self.launch(launch);
         }
         self.refresh_filter();
+        self.fetch_lists_if_due();
+        // A long-running browser still refreshes weekly.
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local(LIST_CHECK, move || match me.upgrade() {
+            Some(app) => {
+                app.fetch_lists_if_due();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+
+    fn fetch_lists_if_due(self: &Rc<Self>) {
         let last = self
             .store
             .pref("lists_fetched")
             .and_then(|s| s.parse().ok());
-        if (Lists {
+        let lists = Lists {
             dir: self.lists.clone(),
-        })
-        .due(last, now_secs())
-        {
+        };
+        if lists.due(last, now_secs()) && !self.fetching.replace(true) {
             self.fetch_lists();
         }
     }
@@ -316,7 +335,7 @@ impl App {
     }
 
     pub fn open_window(self: &Rc<Self>, private: bool, urls: &[String]) {
-        if !private {
+        if !private && self.on_disk {
             // Data may now be written: if we're killed, the next start cleans up.
             self.set_pref("cleanup_pending", "1");
         }
@@ -373,7 +392,7 @@ impl App {
             if !left(true) {
                 self.reset_private();
             }
-        } else if !left(false) {
+        } else if !left(false) && self.on_disk {
             // Keep running until the cleanup is done (or times out).
             let hold = Rc::new(RefCell::new(Some(self.gtk.hold())));
             let h = hold.clone();
@@ -493,8 +512,7 @@ impl App {
                 if have && old.as_deref() == Some(hash.as_str()) {
                     return None;
                 }
-                let json = blocking::to_webkit_json(&refs)
-                    .and_then(|json| blocking::with_ping_block(&json));
+                let json = blocking::webkit_filter(&refs);
                 Some(json.map(|json| (hash, json)))
             });
             match job.await {
@@ -540,26 +558,19 @@ impl App {
         }
     }
 
-    /// Weekly: download both lists, keep valid ones, recompile.
+    /// Weekly: download both lists, keep valid ones, recompile. Until both came,
+    /// the next check (LIST_CHECK) tries again.
     fn fetch_lists(self: &Rc<Self>) {
         let app = self.clone();
         let dir = self.lists.clone();
         glib::spawn_future_local(async move {
-            let fetched = gio::spawn_blocking(move || {
-                let lists = Lists { dir };
-                LIST_URLS.iter().all(|(name, url)| {
-                    match blocking::fetch(url).and_then(|body| lists.accept_download(name, &body)) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("safnet: refreshing {name}: {e}");
-                            false
-                        }
-                    }
-                })
-            })
-            .await;
-            if matches!(fetched, Ok(true)) {
+            let fetched = gio::spawn_blocking(move || Lists { dir }.refresh(blocking::fetch)).await;
+            app.fetching.set(false);
+            let Ok(fetched) = fetched else { return };
+            if fetched.all {
                 app.set_pref("lists_fetched", &now_secs().to_string());
+            }
+            if fetched.some {
                 // A matcher built from the old lists is rebuilt on next use.
                 app.matcher.borrow_mut().take();
                 app.matcher_started.set(false);
@@ -636,11 +647,22 @@ impl App {
         web::set_third_party(&self.sessions.private, policies[1]);
     }
 
-    /// Clears history and all website data, kept sites included.
+    /// Clears history, kept and allowed sites, the downloads list and all website
+    /// data, kept sites' included.
     pub fn forget_everything(&self) {
-        if let Err(e) = self.store.clear_history() {
-            eprintln!("safnet: clearing history: {e}");
+        let private = self
+            .windows
+            .borrow()
+            .iter()
+            .filter(|w| w.private)
+            .map(|w| w.store.clone())
+            .collect::<Vec<_>>();
+        for store in std::iter::once(&self.store).chain(&private) {
+            if let Err(e) = store.forget_everything() {
+                eprintln!("safnet: forgetting history and sites: {e}");
+            }
         }
+        self.downloads.forget(|d| !d.running());
         for session in [&self.sessions.normal, &self.sessions.private] {
             if let Some(manager) = session.website_data_manager() {
                 if let Some(icons) = manager.favicon_database() {
@@ -662,7 +684,7 @@ impl App {
 
     /// After the main loop: finish (or run) the cleanup, waiting at most CLEANUP_TIMEOUT.
     fn shutdown(self: &Rc<Self>) {
-        let pending = self.store.pref("cleanup_pending").as_deref() == Some("1");
+        let pending = self.on_disk && self.store.pref("cleanup_pending").as_deref() == Some("1");
         if !self.cleaning.get() && pending {
             self.windows.borrow_mut().clear();
             self.cleanup(|| {});

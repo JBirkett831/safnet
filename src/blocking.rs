@@ -60,6 +60,15 @@ pub fn to_webkit_json_capped(lists: &[&str], cap: usize) -> anyhow::Result<Strin
 pub const PING_RULE: &str =
     r#"{"trigger":{"url-filter":".*","resource-type":["ping"]},"action":{"type":"block"}}"#;
 
+/// The WebKit filter: the lists' rules plus [`PING_RULE`], within WebKit's rule limit.
+pub fn webkit_filter(lists: &[&str]) -> anyhow::Result<String> {
+    webkit_filter_capped(lists, WEBKIT_MAX_RULES)
+}
+
+fn webkit_filter_capped(lists: &[&str], cap: usize) -> anyhow::Result<String> {
+    with_ping_block(&to_webkit_json_capped(lists, cap.saturating_sub(1))?)
+}
+
 /// Appends [`PING_RULE`] last, so no list exception can undo it.
 pub fn with_ping_block(json: &str) -> anyhow::Result<String> {
     let mut rules: Vec<serde_json::Value> = serde_json::from_str(json)?;
@@ -112,7 +121,29 @@ pub struct Lists {
 
 const LIST_NAMES: [(&str, &str); 2] = [("easylist", EASYLIST), ("easyprivacy", EASYPRIVACY)];
 
+/// Where each list is downloaded from.
+pub const LIST_URLS: [(&str, &str); 2] = [
+    ("easylist", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+];
+
+/// What a refresh got: some list (so recompile), every list (so it's done for the week).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refreshed {
+    pub some: bool,
+    pub all: bool,
+}
+
+/// A list's text without a leading byte order mark.
+fn without_bom(body: &str) -> &str {
+    body.strip_prefix('\u{feff}').unwrap_or(body)
+}
+
 fn is_valid_list(body: &str) -> bool {
+    let body = without_bom(body);
     body.starts_with("[Adblock Plus") && body.lines().count() >= MIN_LIST_LINES
 }
 
@@ -145,9 +176,25 @@ impl Lists {
         }
         fs::create_dir_all(&self.dir)?;
         let tmp = self.dir.join(format!("{name}.txt.tmp"));
-        fs::write(&tmp, body)?;
+        fs::write(&tmp, without_bom(body))?;
         fs::rename(&tmp, self.path(name))?;
         Ok(())
+    }
+
+    /// Downloads each list with `fetch` (a failed one doesn't stop the other) and
+    /// keeps the valid ones.
+    pub fn refresh(&self, fetch: impl Fn(&str) -> anyhow::Result<String>) -> Refreshed {
+        let mut got = 0;
+        for (name, url) in LIST_URLS {
+            match fetch(url).and_then(|body| self.accept_download(name, &body)) {
+                Ok(()) => got += 1,
+                Err(e) => eprintln!("safnet: refreshing {name}: {e}"),
+            }
+        }
+        Refreshed {
+            some: got > 0,
+            all: got == LIST_URLS.len(),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -309,6 +356,53 @@ mod tests {
         assert_eq!(last["url-filter"], ".*");
         assert_eq!(last["resource-type"], serde_json::json!(["document"]));
         assert_eq!(last["load-type"], serde_json::json!(["first-party"]));
+    }
+
+    #[test]
+    fn ping_rule_fits_under_the_cap() {
+        let list = "||a.example^\n||b.example^\n||c.example^\n||d.example^\n";
+        let rules: Vec<serde_json::Value> =
+            serde_json::from_str(&webkit_filter_capped(&[list], 3).unwrap()).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[2]["trigger"]["resource-type"][0], "ping");
+    }
+
+    #[test]
+    fn bom_prefixed_download_accepted_without_the_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = Lists {
+            dir: dir.path().to_path_buf(),
+        };
+        let good = valid_list("bom");
+        lists
+            .accept_download("easyprivacy", &format!("\u{feff}{good}"))
+            .unwrap();
+        assert_eq!(lists.current()[1], good);
+    }
+
+    #[test]
+    fn each_list_refreshes_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = Lists {
+            dir: dir.path().to_path_buf(),
+        };
+        let good = valid_list("p");
+        let got = lists.refresh(|url| {
+            if url.contains("easyprivacy") {
+                Ok(good.clone())
+            } else {
+                Err(anyhow!("offline"))
+            }
+        });
+        assert_eq!(
+            got,
+            Refreshed {
+                some: true,
+                all: false
+            }
+        );
+        assert_eq!(lists.current()[0], EASYLIST);
+        assert_eq!(lists.current()[1], good);
     }
 
     #[test]

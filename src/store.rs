@@ -52,6 +52,8 @@ impl Store {
     }
 
     fn init(conn: Connection) -> anyhow::Result<Store> {
+        // Deleted rows are overwritten, not left in free pages.
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
         Ok(Store { conn })
     }
@@ -114,8 +116,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn clear_history(&self) -> anyhow::Result<()> {
-        self.conn.execute("DELETE FROM history", [])?;
+    /// Forgets history and every site's kept/allowed mark (bookmarks and prefs
+    /// stay), then compacts the file so nothing lingers in free pages.
+    pub fn forget_everything(&self) -> anyhow::Result<()> {
+        self.conn
+            .execute_batch("DELETE FROM history; DELETE FROM sites; VACUUM;")?;
         Ok(())
     }
 
@@ -292,12 +297,24 @@ mod tests {
     }
 
     #[test]
-    fn clear_history_keeps_bookmarks() {
-        let s = Store::memory();
+    fn forget_everything_clears_history_and_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("s.db")).unwrap();
+        let secure: i64 = s
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure, 1);
         s.visit("https://hist/", "H").unwrap();
+        s.keep("a.com", true).unwrap();
+        s.allow("b.com", true).unwrap();
         s.toggle_bookmark("https://b/", "B").unwrap();
-        s.clear_history().unwrap();
+        s.set_pref("search", "brave").unwrap();
+        s.forget_everything().unwrap();
         assert!(s.suggest("hist", 5).is_empty());
-        assert_eq!(s.suggest("b", 5), vec![(u("https://b/"), u("B"))]);
+        assert!(s.kept().is_empty());
+        assert!(s.allowed().is_empty());
+        assert!(s.is_bookmarked("https://b/"));
+        assert_eq!(s.pref("search"), Some(u("brave")));
     }
 }

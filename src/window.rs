@@ -584,7 +584,9 @@ impl BrowserWindow {
 
     pub fn close_tab(&self, id: TabId) {
         let closed = self.tabs.borrow_mut().close(id);
-        if let Some(view) = self.views.borrow_mut().remove(&id) {
+        // Out of `views` before the stack lets go of it (that can call back in).
+        let view = self.views.borrow_mut().remove(&id);
+        if let Some(view) = view {
             self.stack.remove(&view.web);
         }
         self.debug("close");
