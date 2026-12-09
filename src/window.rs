@@ -14,7 +14,7 @@ use crate::address::{Search, resolve};
 use crate::app::App;
 use crate::blocked_page;
 use crate::blocking::{Matcher, blocked_hosts};
-use crate::chrome::Chrome;
+use crate::chrome::{Chrome, cover_colour};
 use crate::downloads::Downloads;
 use crate::keys::{self, Action};
 use crate::privacy;
@@ -24,6 +24,11 @@ use crate::tabs::{Closed, TabId, Tabs, main_colour};
 use crate::web;
 
 const NEW_TAB: &str = "safnet://newtab";
+/// The stand-in page over a new tab: frames the tab draws after loading before
+/// it fades, how long the fade takes, and the most it stays.
+const COVER_FRAMES: u32 = 6;
+const COVER_FADE_MS: f64 = 120.0;
+const COVER_MAX_MS: u64 = 1000;
 
 const ZOOM_MIN: f64 = 0.3;
 const ZOOM_MAX: f64 = 5.0;
@@ -193,9 +198,8 @@ pub struct BrowserWindow {
     pub overlay: gtk::Overlay,
     pub stack: gtk::Stack,
     pub chrome: Chrome,
-    /// A still of the page that was showing, over a new tab until it has drawn
-    /// (a new view shows blank, or garbage on some GPUs, for its first frames).
-    cover: RefCell<Option<(TabId, gtk::Picture)>>,
+    /// The stand-in page over a new tab until it has drawn (`cover_until_drawn`).
+    cover: RefCell<Option<(TabId, gtk::DrawingArea)>>,
     pub tabs: RefCell<Tabs>,
     views: RefCell<HashMap<TabId, Rc<View>>>,
     /// The window's own store: the app's, or an in-memory one for private windows
@@ -827,43 +831,56 @@ impl BrowserWindow {
         }
     }
 
-    /// Covers the page area with a still of what it shows now, until tab `id`
-    /// has drawn (`uncover`), or half a second at most.
+    /// Covers the page area with a stand-in page in the new tab page's colour
+    /// until tab `id` has drawn (`uncover_when_drawn`), a second at most. A new
+    /// view shows blank white, or garbage on Apple GPUs, for its first frames,
+    /// and the bar's glass would blur that too.
     fn cover_until_drawn(&self, id: TabId) {
         self.uncover(None);
-        let Some(old) = self.stack.visible_child() else {
-            return;
-        };
-        let still = gtk::WidgetPaintable::new(Some(&old)).current_image();
-        let picture = gtk::Picture::for_paintable(&still);
-        picture.set_content_fit(gtk::ContentFit::Fill);
-        picture.set_can_shrink(true);
-        picture.set_can_target(false);
+        let colour = cover_colour(self.chrome.page_dark());
+        let stand_in = gtk::DrawingArea::new();
+        stand_in.set_can_target(false);
+        stand_in.set_draw_func(move |_, cr, _, _| {
+            cr.set_source_rgb(
+                f64::from(colour[0]),
+                f64::from(colour[1]),
+                f64::from(colour[2]),
+            );
+            let _ = cr.paint();
+        });
         // Over the pages, under the bar.
-        picture.insert_before(&self.overlay, Some(&self.chrome));
-        *self.cover.borrow_mut() = Some((id, picture));
+        stand_in.insert_before(&self.overlay, Some(&self.chrome));
+        self.chrome.set_covered(true);
+        *self.cover.borrow_mut() = Some((id, stand_in));
         let me = self.me.clone();
-        glib::timeout_add_local_once(Duration::from_millis(500), move || {
+        glib::timeout_add_local_once(Duration::from_millis(COVER_MAX_MS), move || {
             if let Some(w) = me.upgrade() {
-                w.uncover(Some(id));
+                w.fade_cover(id);
             }
         });
     }
 
-    /// Takes the cover away: for tab `only`, or whichever it is.
+    /// Takes the stand-in away at once: for tab `only`, or whichever it is.
     fn uncover(&self, only: Option<TabId>) {
-        let mut cover = self.cover.borrow_mut();
-        if cover
-            .as_ref()
-            .is_some_and(|(id, _)| only.is_none_or(|o| o == *id))
-            && let Some((_, picture)) = cover.take()
-        {
-            picture.unparent();
+        let taken = {
+            let mut cover = self.cover.borrow_mut();
+            if cover
+                .as_ref()
+                .is_some_and(|(id, _)| only.is_none_or(|o| o == *id))
+            {
+                cover.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, stand_in)) = taken {
+            stand_in.unparent();
+            self.chrome.set_covered(false);
         }
     }
 
-    /// Tab `id` finished loading under the cover: off after two more frames, so
-    /// what it drew is on screen.
+    /// Tab `id` finished loading under the stand-in: let it draw a few frames,
+    /// then fade the stand-in out.
     fn uncover_when_drawn(&self, id: TabId, web: &WebView) {
         if !self.cover.borrow().as_ref().is_some_and(|(c, _)| *c == id) {
             return;
@@ -872,11 +889,42 @@ impl BrowserWindow {
         let frames = Cell::new(0);
         web.add_tick_callback(move |_, _| {
             frames.set(frames.get() + 1);
-            if frames.get() < 2 {
+            if frames.get() < COVER_FRAMES {
                 return glib::ControlFlow::Continue;
             }
             if let Some(w) = me.upgrade() {
-                w.uncover(Some(id));
+                w.fade_cover(id);
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Fades tab `id`'s stand-in out, then takes it away.
+    fn fade_cover(&self, id: TabId) {
+        let stand_in = match self.cover.borrow().as_ref() {
+            Some((c, w)) if *c == id => w.clone(),
+            _ => return,
+        };
+        if stand_in.opacity() < 1.0 {
+            return; // Already fading.
+        }
+        stand_in.set_opacity(0.999);
+        // The page has drawn: the glass can blur it again.
+        self.chrome.set_covered(false);
+        let me = self.me.clone();
+        let start = Cell::new(None);
+        stand_in.add_tick_callback(move |w, clock| {
+            let now = clock.frame_time();
+            let t0 = start.get().unwrap_or(now);
+            start.set(Some(t0));
+            let ms = (now - t0) as f64 / 1000.0;
+            let left = 1.0 - (ms / COVER_FADE_MS).min(1.0);
+            w.set_opacity(left.max(0.001));
+            if left > 0.0 {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(me) = me.upgrade() {
+                me.uncover(Some(id));
             }
             glib::ControlFlow::Break
         });

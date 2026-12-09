@@ -337,6 +337,16 @@ pub fn is_dark(prefer_dark: bool, scheme: Option<&str>) -> bool {
 }
 
 /// Glass fill, RGBA.
+/// The new tab page's background (data/newtab.css), for the stand-in page
+/// shown while a new tab draws.
+pub fn cover_colour(dark: bool) -> [f32; 4] {
+    let [r, g, b] = if dark { COVER_DARK } else { COVER_LIGHT };
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+const COVER_LIGHT: [u8; 3] = [0xf8, 0xf8, 0xf6];
+const COVER_DARK: [u8; 3] = [0x1e, 0x1e, 0x20];
+
 pub fn glass(t: Tone) -> [f32; 4] {
     match t {
         Tone::Light => [1.0, 1.0, 1.0, 0.72],
@@ -616,6 +626,19 @@ mod tests {
         assert_eq!(red[2], mix([0xbd; 3], [255, 0, 0], 0.3));
         let cur = bead_stops(Some([255, 0, 0]), true);
         assert_eq!(cur[2], [0x9f, 0xb8, 0xc9]);
+    }
+
+    #[test]
+    fn stand_in_page_matches_new_tab_page() {
+        let css = include_str!("../../data/newtab.css");
+        let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+        assert!(css.contains(&format!("background: {}", hex(COVER_LIGHT))));
+        assert!(css.contains(&format!("background: {}", hex(COVER_DARK))));
+        assert_eq!(
+            cover_colour(false),
+            [248.0 / 255.0, 248.0 / 255.0, 246.0 / 255.0, 1.0]
+        );
+        assert_eq!(cover_colour(true)[3], 1.0);
     }
 
     #[test]

@@ -115,7 +115,10 @@ impl Chrome {
             8.0,
         );
         s.push_rounded_clip(&rr);
-        if let Some(p) = self.imp().paintable.get() {
+        if self.imp().covered.get() {
+            // The stand-in page is a flat colour: so is its blur.
+            s.append_color(&rgba(cover_colour(self.page_dark())), &grect(r));
+        } else if let Some(p) = self.imp().paintable.get() {
             s.push_blur(BLUR);
             p.snapshot(s, f64::from(self.width()), f64::from(self.height()));
             s.pop();

@@ -139,6 +139,8 @@ mod imp {
         pub(super) text: OnceCell<gtk::Text>,
         pub(super) popup: RefCell<Option<gtk::Widget>>,
         pub(super) paintable: OnceCell<gtk::WidgetPaintable>,
+        /// A stand-in page covers the pages: the glass blurs its colour, not them.
+        pub(super) covered: Cell<bool>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) finder: RefCell<Option<(webkit6::FindController, Vec<glib::SignalHandlerId>)>>,
     }
@@ -886,6 +888,17 @@ impl Chrome {
         self.st().dark = dark;
         self.queue_draw();
         self.update_tone_class();
+    }
+
+    /// Whether pages show dark (SafNet's own pages follow the system).
+    pub fn page_dark(&self) -> bool {
+        self.imp().st.borrow().dark
+    }
+
+    /// A stand-in page covers the pages (or no longer does).
+    pub fn set_covered(&self, covered: bool) {
+        self.imp().covered.set(covered);
+        self.queue_draw();
     }
 
     fn tone(&self) -> Tone {
