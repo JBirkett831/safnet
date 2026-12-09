@@ -1,3 +1,43 @@
 # SafNet
 
-SafNet is a private WebKit browser for Safyre OS, written in Rust. Pages are grouped by site, trackers are kept apart, and the address bar, keys and tabs follow the rest of the Safyre desktop.
+SafNet is the private web browser for [Safyre OS](https://github.com/JBirkett831/safyre-os),
+built on WebKitGTK 6 and written in Rust. It is shaped for the meniscus drop
+desktop: the page fills the drop, one glass bar floats near the bottom, and
+tabs are glass beads along the bottom curve (hover one for its name; Ctrl+H
+hides them).
+
+## Private by default
+
+- Ads and trackers are blocked with EasyList and EasyPrivacy, built into
+  WebKit's content filter. The lists ship with SafNet and are refreshed once a
+  week; that is the only connection SafNet makes on its own.
+- Third-party cookies are refused and WebKit's tracking prevention is on.
+- Sites you sign into stay signed in; every other site's cookies and data are
+  wiped when SafNet closes (also after a crash). "Forget everything" clears
+  history and all sign-ins.
+- Private windows (Ctrl+Shift+P) save nothing and start fresh each time.
+- No telemetry, no accounts, no sync, no remote search suggestions.
+
+## Blocking sites
+
+"Block this site" in the panel by the address bar (or "Blocked sites…") stops
+a site and all its subdomains completely: typed addresses, links, redirects,
+popups, hidden frames and images. SafNet shows a "stopped" page with an
+Unblock button instead.
+
+## Building
+
+Needs `gtk4-devel` and `webkitgtk6.0-devel` (Fedora names) and a Rust
+toolchain:
+
+```sh
+cargo build --release
+./target/release/safnet https://example.com
+```
+
+`cargo test` runs the unit tests. Packaging for Safyre OS lives in the
+safyre-os repo (`packages/safnet`).
+
+## License
+
+MIT
