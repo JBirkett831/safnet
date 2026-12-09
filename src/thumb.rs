@@ -40,7 +40,31 @@ fn media_type(content_type: &str) -> String {
 
 /// Whether a reply with `content_type` and `len` (if given) is a thumbnail to show.
 pub fn accept(content_type: &str, len: Option<u64>) -> bool {
-    media_type(content_type).starts_with("image/") && len.is_none_or(|l| l <= MAX_BYTES)
+    // Not SVG: opened as a page, its scripts would run in the safnet: origin.
+    let ty = media_type(content_type);
+    ty.starts_with("image/") && ty != "image/svg+xml" && len.is_none_or(|l| l <= MAX_BYTES)
+}
+
+/// `path` with its `.` and `..` segments collapsed (RFC 3986 5.2.4).
+fn remove_dot_segments(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let mut dir = false;
+    for seg in &segments {
+        dir = matches!(*seg, "." | "..");
+        match *seg {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let mut path = format!("/{}", out.join("/"));
+    if dir && !out.is_empty() {
+        path.push('/');
+    }
+    path
 }
 
 /// Where a redirect from `base` to `location` goes, if it's a web address.
@@ -49,21 +73,42 @@ pub fn resolve(base: &str, location: &str) -> Option<String> {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    let path = if path.is_empty() { "/" } else { path };
+    // Fragments are never sent.
+    let location = location.split('#').next().unwrap_or("");
     let has_scheme = location
         .find(':')
-        .is_some_and(|i| !location[..i].contains(['/', '?', '#']));
-    let url = if let Some(net) = location.strip_prefix("//") {
-        format!("{scheme}://{net}")
-    } else if location.starts_with('/') {
-        format!("{scheme}://{authority}{location}")
+        .is_some_and(|i| !location[..i].contains(['/', '?']));
+    let (scheme, authority, target) = if let Some(net) = location.strip_prefix("//") {
+        let end = net.find(['/', '?']).unwrap_or(net.len());
+        (scheme, &net[..end], net[end..].to_string())
     } else if has_scheme {
-        location.to_string()
+        let url = check_url(location)?;
+        let (scheme, rest) = url.split_once("://")?;
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        return check_url(&format!(
+            "{scheme}://{}{}",
+            &rest[..end],
+            normalize_target(&rest[end..])
+        ));
+    } else if location.starts_with('/') {
+        (scheme, authority, location.to_string())
+    } else if location.is_empty() || location.starts_with('?') {
+        (scheme, authority, format!("{path}{location}"))
     } else {
         let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
-        let dir = if dir.is_empty() { "/" } else { dir };
-        format!("{scheme}://{authority}{dir}{location}")
+        (scheme, authority, format!("{dir}{location}"))
     };
-    check_url(&url)
+    check_url(&format!(
+        "{scheme}://{authority}{}",
+        normalize_target(&target)
+    ))
+}
+
+/// A path and query with the path's dot segments collapsed.
+fn normalize_target(target: &str) -> String {
+    let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
+    format!("{}{query}", remove_dot_segments(path))
 }
 
 /// Blocking; call off the main thread. The image's bytes and content type.
@@ -271,6 +316,56 @@ mod tests {
         assert!(fetch(&format!("{base}/a.png"), ok).is_err());
         assert!(fetch("http://bad.example/x.png", ok).is_err());
         assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn thumb_rejects_svg() {
+        for t in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            " image/svg+xml ",
+        ] {
+            assert!(!accept(t, Some(10)), "{t}");
+        }
+    }
+
+    #[test]
+    fn redirect_to_query_only() {
+        let b = "https://a.org/p/q.png?x=1";
+        assert_eq!(
+            resolve(b, "?y=2").as_deref(),
+            Some("https://a.org/p/q.png?y=2")
+        );
+        assert_eq!(
+            resolve("https://a.org", "?y").as_deref(),
+            Some("https://a.org/?y")
+        );
+    }
+
+    #[test]
+    fn redirect_collapses_dot_segments() {
+        let b = "https://a.org/p/q/r.png";
+        assert_eq!(
+            resolve(b, "./s.png").as_deref(),
+            Some("https://a.org/p/q/s.png")
+        );
+        assert_eq!(
+            resolve(b, "../s.png").as_deref(),
+            Some("https://a.org/p/s.png")
+        );
+        assert_eq!(
+            resolve(b, "../../../../s.png").as_deref(),
+            Some("https://a.org/s.png")
+        );
+        assert_eq!(
+            resolve(b, "/a/./b/../c?d=../e").as_deref(),
+            Some("https://a.org/a/c?d=../e")
+        );
+        assert_eq!(
+            resolve(b, "https://c.net/x/../y").as_deref(),
+            Some("https://c.net/y")
+        );
+        assert_eq!(resolve(b, "..").as_deref(), Some("https://a.org/p/"));
     }
 
     #[test]
