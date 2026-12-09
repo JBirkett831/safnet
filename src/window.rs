@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use webkit6::prelude::*;
-use webkit6::{LoadEvent, WebView};
+use webkit6::{BackForwardListItem, LoadEvent, WebView};
 
 use crate::address::{Search, resolve};
 use crate::app::App;
@@ -103,6 +103,8 @@ struct View {
     resume: RefCell<Option<Resume>>,
     /// The blocked page is about to load (a stop can be reported twice).
     showing: Cell<bool>,
+    /// The address of the page last committed: what the view shows.
+    committed: RefCell<String>,
 }
 
 /// Answers a view's `decide-policy` about blocked sites for its window.
@@ -130,6 +132,29 @@ impl web::Guard for WindowGuard {
             w.debug(&format!("unblock {site}"));
             w.app.set_blocked(site, false);
         }
+    }
+
+    fn shows(&self, web: &WebView) -> String {
+        let view = self.0.upgrade().and_then(|w| w.view_of(web));
+        view.map(|v| v.committed.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    fn skip(&self, web: &WebView, item: Option<BackForwardListItem>) {
+        let Some(w) = self.0.upgrade() else { return };
+        let Some(v) = w.view_of(web) else { return };
+        // A blocked page about to load for the skipped address isn't needed.
+        v.showing.set(false);
+        let (me, view) = (self.0.clone(), Rc::downgrade(&v));
+        glib::idle_add_local_once(move || {
+            let (Some(w), Some(v)) = (me.upgrade(), view.upgrade()) else {
+                return;
+            };
+            match item {
+                Some(item) => v.web.go_to_back_forward_list_item(&item),
+                None => w.load_in(&v, NEW_TAB),
+            }
+        });
     }
 }
 
@@ -386,6 +411,7 @@ impl BrowserWindow {
             attempted: RefCell::new(None),
             resume: RefCell::new(None),
             showing: Cell::new(false),
+            committed: RefCell::new(String::new()),
         });
         self.connect_view(id, &view);
         self.stack.add_child(&web);
@@ -421,8 +447,10 @@ impl BrowserWindow {
         }
         let view = Rc::downgrade(&v);
         glib::idle_add_local_once(move || {
-            if let Some(v) = view.upgrade() {
-                v.showing.set(false);
+            // Not if a skip past the blocked address took its place.
+            if let Some(v) = view.upgrade()
+                && v.showing.replace(false)
+            {
                 v.web.load_uri(&page);
             }
         });
@@ -440,6 +468,13 @@ impl BrowserWindow {
             } else if blocked_page::page_site(&uri).as_deref() == Some(site) {
                 let next = resume(view.web.can_go_back(), view.attempted.borrow().as_deref());
                 *view.resume.borrow_mut() = Some(next);
+                view.web.evaluate_javascript(
+                    blocked_page::UNBLOCKING_JS,
+                    None,
+                    None,
+                    None::<&gio::Cancellable>,
+                    |_| {},
+                );
             }
         }
     }
@@ -587,6 +622,11 @@ impl BrowserWindow {
                 w.chrome.untuck();
             }
             w.chrome.refresh();
+            if event == LoadEvent::Committed
+                && let Some(v) = w.views.borrow().get(&id)
+            {
+                *v.committed.borrow_mut() = web.uri().map(|u| u.to_string()).unwrap_or_default();
+            }
             if event == LoadEvent::Finished {
                 let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
                 if records_visit(w.private, &uri) {

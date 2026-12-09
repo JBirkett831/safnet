@@ -3,7 +3,7 @@
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use crate::newtab::escape;
-use crate::site::site_of_input;
+use crate::site::{host_of, site_of};
 
 const CSS: &str = "\
 :root { color-scheme: light dark; }
@@ -40,6 +40,11 @@ pub fn html(site: &str) -> String {
     )
 }
 
+/// Run in the blocked page once its site is unblocked: the button turns into
+/// "Unblocking…" until the filters are rebuilt and the tab goes on.
+pub const UNBLOCKING_JS: &str = "var a = document.querySelector('a'); \
+     if (a) { a.removeAttribute('href'); a.textContent = 'Unblocking\u{2026}'; }";
+
 /// The blocked page's address for `site`.
 pub fn url(site: &str) -> String {
     format!(
@@ -50,18 +55,23 @@ pub fn url(site: &str) -> String {
 
 /// The site a blocked page (`safnet://blocked?site=…`) is about.
 pub fn page_site(uri: &str) -> Option<String> {
-    let site = uri.strip_prefix("safnet://blocked?site=")?;
-    site_of_input(&percent_decode_str(site).decode_utf8().ok()?)
+    site_param(uri.strip_prefix("safnet://blocked?site=")?)
+}
+
+/// A percent-encoded `site` parameter: any site the list can hold, as
+/// [`site_of`] gives it for a URL's host (IPv6 and dotless names too).
+fn site_param(site: &str) -> Option<String> {
+    let site = percent_decode_str(site).decode_utf8().ok()?;
+    host_of(&format!("x://{site}")).map(|h| site_of(&h))
 }
 
 /// The site to unblock, only for a `safnet://unblock?site=…` navigation that came
 /// from the blocked page itself (`from`), so no web page can unblock a site.
 pub fn unblock_target(uri: &str, from: Option<&str>) -> Option<String> {
-    if !from?.starts_with("safnet://blocked") {
+    if !from?.starts_with("safnet://blocked?") {
         return None;
     }
-    let site = uri.strip_prefix("safnet://unblock?site=")?;
-    site_of_input(&percent_decode_str(site).decode_utf8().ok()?)
+    site_param(uri.strip_prefix("safnet://unblock?site=")?)
 }
 
 #[cfg(test)]
@@ -88,6 +98,12 @@ mod tests {
         );
         assert_eq!(unblock_target(uri, Some("https://evil.net/")), None);
         assert_eq!(unblock_target(uri, None), None);
+        // Only the blocked page itself, not some other safnet://blocked… address.
+        assert_eq!(unblock_target(uri, Some("safnet://blocked")), None);
+        assert_eq!(
+            unblock_target(uri, Some("safnet://blockedx?site=x.com")),
+            None
+        );
         assert_eq!(
             unblock_target("https://x.com/", Some("safnet://blocked")),
             None
@@ -102,6 +118,10 @@ mod tests {
         assert_eq!(page_site("safnet://blocked?site=").as_deref(), None);
         assert_eq!(page_site("safnet://newtab"), None);
         assert_eq!(page_site("https://x.com/?site=x.com"), None);
+        // Any site the list can hold round-trips: IPv6, a name without a dot.
+        for site in ["[::1]", "router", "127.0.0.1", "xn--bcher-kva.de"] {
+            assert_eq!(page_site(&url(site)).as_deref(), Some(site), "{site}");
+        }
     }
 
     #[test]
@@ -111,10 +131,14 @@ mod tests {
         assert_eq!(
             unblock_target(
                 "safnet://unblock?site=example%2Eco%2Euk",
-                Some("safnet://blocked")
+                Some("safnet://blocked?site=example%2Eco%2Euk")
             )
             .as_deref(),
             Some("example.co.uk")
+        );
+        assert_eq!(
+            unblock_target("safnet://unblock?site=%5B%3A%3A1%5D", Some(&url("[::1]"))).as_deref(),
+            Some("[::1]")
         );
     }
 }

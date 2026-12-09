@@ -7,9 +7,9 @@ use gtk::{gdk, gio, glib};
 
 use webkit6::prelude::*;
 use webkit6::{
-    CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision, NavigationType,
-    NetworkSession, PolicyDecision, PolicyDecisionType, ResponsePolicyDecision, Settings,
-    UserContentFilter, UserContentInjectedFrames, UserContentManager, UserScript,
+    BackForwardListItem, CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision,
+    NavigationType, NetworkSession, PolicyDecision, PolicyDecisionType, ResponsePolicyDecision,
+    Settings, UserContentFilter, UserContentInjectedFrames, UserContentManager, UserScript,
     UserScriptInjectionTime, WebContext, WebView,
 };
 
@@ -134,6 +134,12 @@ pub trait Guard {
     fn stopped(&self, view: &WebView, uri: &str, site: &str);
     /// The blocked page's Unblock button was clicked for `site`.
     fn unblock(&self, site: &str);
+    /// The address of the page the view last committed (what it shows; during a
+    /// back/forward WebKit already reports the target as the view's address).
+    fn shows(&self, view: &WebView) -> String;
+    /// A back/forward from the blocked page was turned past blocked addresses:
+    /// go to `item`, or to the new tab page when None.
+    fn skip(&self, view: &WebView, item: Option<BackForwardListItem>);
 }
 
 /// What happens to a navigation to a blocked site.
@@ -150,8 +156,9 @@ pub enum Stop {
 /// Whether a navigation to `uri` is surely the page's own, not a frame's. A view
 /// already showing `uri` (`view_uri`) is loading a typed address or following
 /// the page's own redirect. A back/forward or reload to an address in the view's
-/// `history` (its current, back and forward items) moves the page itself (and a
-/// page-cache restore makes no request the filter could stop); WebKit gives a
+/// `history` (its current item and its whole back and forward lists) moves the
+/// page itself (and a page-cache restore makes no request the filter could
+/// stop); WebKit gives a
 /// frame its page's load type too, so a frame's address, not in the history,
 /// doesn't count.
 pub fn page_navigation(
@@ -165,16 +172,74 @@ pub fn page_navigation(
             && history.iter().any(|h| h == uri))
 }
 
-/// The addresses of `view`'s current, back and forward history items.
-fn history_around(view: &WebView) -> Vec<String> {
-    let Some(list) = view.back_forward_list() else {
-        return Vec::new();
+/// Where a back/forward from the blocked page to a blocked address goes instead.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// The history item at this index.
+    To(usize),
+    /// No allowed page that way: the new tab page.
+    NewTab,
+}
+
+const BLOCKED_PAGE: &str = "safnet://blocked?";
+
+/// A back/forward to the blocked `target` while the view `shows` the blocked
+/// page: on past the target, the same way, to the first address that is neither
+/// `blocked` nor a blocked page. `history` holds the view's addresses, oldest
+/// first, `current` the current one's index. WebKit may already have made the
+/// target current when it asks; then the move came from the nearest item
+/// holding the page shown (on a tie, the later one: Back is the usual move).
+/// None when the view doesn't show the blocked page, or `target` isn't in the
+/// history (a frame's).
+pub fn skip_blocked(
+    history: &[String],
+    shows: &str,
+    current: usize,
+    target: &str,
+    blocked: impl Fn(&str) -> bool,
+) -> Option<Skip> {
+    if !shows.starts_with(BLOCKED_PAGE) {
+        return None;
+    }
+    let nearest = |to: usize, want: &str| {
+        (0..history.len())
+            .filter(|&i| i != to && history[i] == want)
+            .min_by_key(|&i| (i.abs_diff(to), std::cmp::Reverse(i)))
     };
-    [list.current_item(), list.back_item(), list.forward_item()]
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.uri().map(|u| u.to_string()))
-        .collect()
+    let (at, from) = if history.get(current)? == target {
+        (current, nearest(current, shows)?)
+    } else {
+        (nearest(current, target)?, current)
+    };
+    let allowed = |i: &usize| !history[*i].starts_with(BLOCKED_PAGE) && !blocked(&history[*i]);
+    let to = if from > at {
+        (0..=at).rev().find(allowed)
+    } else {
+        (at..history.len()).find(allowed)
+    };
+    Some(to.map_or(Skip::NewTab, Skip::To))
+}
+
+/// `view`'s history items, oldest first, with their addresses, and the index
+/// of the current one.
+fn history_of(view: &WebView) -> (Vec<Option<BackForwardListItem>>, Vec<String>, usize) {
+    let Some(list) = view.back_forward_list() else {
+        return (Vec::new(), Vec::new(), 0);
+    };
+    let back = list.back_list().len() as i32;
+    let forward = list.forward_list().len() as i32;
+    let items: Vec<_> = (-back..=forward).map(|i| list.nth_item(i)).collect();
+    // Every item keeps its place, so indexes match the items'.
+    let uris = items
+        .iter()
+        .map(|item| {
+            item.as_ref()
+                .and_then(|i| i.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    (items, uris, back as usize)
 }
 
 /// WebKit doesn't say whether a navigation is the page's or a frame's, so a
@@ -305,13 +370,36 @@ fn decide_policy(
             let from = view.uri();
             if let Some(site) = blocked_page::unblock_target(&uri, from.as_deref()) {
                 decision.ignore();
-                guard.unblock(&site);
+                // Only the person's click, never a script on the page.
+                if action.is_user_gesture() {
+                    guard.unblock(&site);
+                }
                 return true;
             }
             if let Some((site, covered)) = guard.check(view, &uri) {
                 let new_window = kind == PolicyDecisionType::NewWindowAction;
                 let kind_of = action.navigation_type();
-                let history = history_around(view);
+                let (items, history, current) = history_of(view);
+                // Back/forward from the blocked page (as right after "Block this
+                // site"): on past the blocked addresses, not onto them again.
+                if !new_window
+                    && kind_of == NavigationType::BackForward
+                    && let Some(to) =
+                        skip_blocked(&history, &guard.shows(view), current, &uri, |u| {
+                            guard.check(view, u).is_some()
+                        })
+                {
+                    if crate::app::debugging() {
+                        eprintln!("safnet: {kind:?} (BackForward) to blocked {uri}: {to:?}");
+                    }
+                    decision.ignore();
+                    let item = match to {
+                        Skip::To(i) => items.into_iter().nth(i).flatten(),
+                        Skip::NewTab => None,
+                    };
+                    guard.skip(view, item);
+                    return true;
+                }
                 let page = page_navigation(from.as_deref(), &history, &uri, kind_of);
                 let what = stop(new_window, page, covered, action.is_user_gesture());
                 if crate::app::debugging() {
@@ -392,10 +480,11 @@ mod tests {
         let target = "https://bad.com/x";
         let other = Some("https://ok.org/");
         let history = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let page_back = history(&["https://ok.org/", target]);
+        let page_back = history(&["https://ok.org/", "https://ok.org/a", target]);
         let no_back = history(&["https://ok.org/", "https://ok.org/a"]);
-        // Back/forward and reload to a page in the view's history move the page
-        // itself (and may restore it from the page cache, which no filter sees).
+        // Back/forward (any number of steps) and reload to a page in the view's
+        // history move the page itself (and may restore it from the page cache,
+        // which no filter sees).
         assert!(page_navigation(other, &page_back, target, BackForward));
         assert!(page_navigation(other, &page_back, target, Reload));
         // A frame loaded again with its page (WebKit gives it the page's load
@@ -408,6 +497,49 @@ mod tests {
         assert!(!page_navigation(other, &page_back, target, Other));
         assert!(!page_navigation(other, &page_back, target, LinkClicked));
         assert!(!page_navigation(None, &page_back, target, FormSubmitted));
+    }
+
+    #[test]
+    fn back_from_the_blocked_page_skips_blocked_history() {
+        let v = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let bad = |u: &str| u.contains("bad.com");
+        let page = "safnet://blocked?site=bad%2Ecom";
+        let x = "https://bad.com/x";
+        // Hijacked to bad.com, blocked it, Back. WebKit has already made the
+        // target current when it asks: on past bad.com to the page before.
+        let h = v(&["https://ok.org/", x, page]);
+        assert_eq!(skip_blocked(&h, page, 1, x, bad), Some(Skip::To(0)));
+        // The same while the blocked page is still current.
+        assert_eq!(skip_blocked(&h, page, 2, x, bad), Some(Skip::To(0)));
+        // Past several blocked items and blocked pages too.
+        let h = v(&[
+            "https://ok.org/a",
+            "https://ok.org/",
+            "https://a.bad.com/",
+            page,
+            x,
+            page,
+        ]);
+        assert_eq!(skip_blocked(&h, page, 4, x, bad), Some(Skip::To(1)));
+        // history.go(-2) from the blocked page onto a blocked item: on from there.
+        let h = v(&["https://ok.org/", x, "https://ok.org/b", page]);
+        assert_eq!(skip_blocked(&h, page, 1, x, bad), Some(Skip::To(0)));
+        assert_eq!(skip_blocked(&h, page, 3, x, bad), Some(Skip::To(0)));
+        // Forward works the same.
+        let h = v(&[page, x, "https://ok.org/c"]);
+        assert_eq!(skip_blocked(&h, page, 1, x, bad), Some(Skip::To(2)));
+        // Nothing allowed that way: the new tab page.
+        let h = v(&[page, x, page]);
+        assert_eq!(skip_blocked(&h, page, 1, x, bad), Some(Skip::NewTab));
+        // Not from the blocked page (Back from an allowed page): no skip, the
+        // blocked page shows as usual, even with a blocked page next to it.
+        let h = v(&["https://ok.org/", x, "https://ok.org/b"]);
+        assert_eq!(skip_blocked(&h, "https://ok.org/b", 1, x, bad), None);
+        let h = v(&[page, x, "https://ok.org/b"]);
+        assert_eq!(skip_blocked(&h, "https://ok.org/b", 1, x, bad), None);
+        // Not a history item (a frame's): not a history move at all.
+        let h = v(&["https://ok.org/", page]);
+        assert_eq!(skip_blocked(&h, page, 1, x, bad), None);
     }
 
     #[test]
