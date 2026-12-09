@@ -77,16 +77,17 @@ fn webkit_filter_with_capped(
     cap: usize,
 ) -> anyhow::Result<String> {
     let sites: BTreeSet<&str> = blocked.iter().map(String::as_str).collect();
-    let room = cap.saturating_sub(1 + sites.len());
+    let room = cap.saturating_sub(1 + 2 * sites.len());
     let mut rules: Vec<serde_json::Value> =
         serde_json::from_str(&to_webkit_json_capped(lists, room)?)?;
     rules.push(serde_json::from_str(PING_RULE)?);
-    rules.extend(sites.into_iter().map(site_block_rule));
+    rules.extend(sites.into_iter().flat_map(site_block_rules));
     Ok(serde_json::to_string(&rules)?)
 }
 
-/// A rule blocking every load from `site` and its subdomains, whatever the resource type.
-pub fn site_block_rule(site: &str) -> serde_json::Value {
+/// Two rules (WebKit has no alternation, so one ends at a delimiter, one at the end) that
+/// block every load from `site` and its subdomains, whatever the resource type.
+pub fn site_block_rules(site: &str) -> [serde_json::Value; 2] {
     let mut escaped = String::new();
     for c in site.chars() {
         if "\\.+*?()[]{}|^$".contains(c) {
@@ -94,9 +95,12 @@ pub fn site_block_rule(site: &str) -> serde_json::Value {
         }
         escaped.push(c);
     }
-    serde_json::json!({
-        "trigger": {"url-filter": format!("^[a-z][a-z0-9+.-]*://([^/:@]*\\.)?{escaped}([:/?#]|$)")},
-        "action": {"type": "block"},
+    let prefix = format!("^[a-z][a-z0-9+.-]*://([^/?#@]*@)?([^/:@]*\\.)?{escaped}");
+    [format!("{prefix}[:/?#]"), format!("{prefix}$")].map(|filter| {
+        serde_json::json!({
+            "trigger": {"url-filter": filter},
+            "action": {"type": "block"},
+        })
     })
 }
 
@@ -277,28 +281,46 @@ pub fn fetch(url: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    fn rule_regex(site: &str) -> regex::Regex {
-        let rule = site_block_rule(site);
-        regex::Regex::new(rule["trigger"]["url-filter"].as_str().unwrap()).unwrap()
+    fn rule_regexes(site: &str) -> Vec<regex::Regex> {
+        site_block_rules(site)
+            .iter()
+            .map(|r| regex::Regex::new(r["trigger"]["url-filter"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn block_rules_use_only_webkit_regex() {
+        for site in ["example.com", "a-b.co.uk", "[::1]", "x.y+z.net"] {
+            for r in site_block_rules(site) {
+                let f = r["trigger"]["url-filter"].as_str().unwrap();
+                for bad in ["|", "{", "\\d", "(?"] {
+                    assert!(!f.contains(bad), "{f} contains {bad}");
+                }
+            }
+        }
     }
 
     #[test]
     fn block_rule_matches_site_and_subdomains() {
-        let re = rule_regex("example.com");
+        let res = rule_regexes("example.com");
+        let matches = |u: &str| res.iter().any(|re| re.is_match(u));
         for yes in [
             "https://example.com/",
             "http://cdn.example.com:8080/x",
             "wss://a.b.example.com",
+            "https://evil.net@example.com/",
+            "https://user:pw@example.com/",
         ] {
-            assert!(re.is_match(yes), "{yes}");
+            assert!(matches(yes), "{yes}");
         }
         for no in [
             "https://notexample.com/",
             "https://example.com.evil.net/",
             "https://evil.net/?u=example.com",
             "https://exampleXcom/",
+            "https://example.com@evil.net/",
         ] {
-            assert!(!re.is_match(no), "{no}");
+            assert!(!matches(no), "{no}");
         }
     }
 
@@ -312,23 +334,21 @@ mod tests {
         let sites = ["b.com", "a.com", "a.com"].map(String::from);
         let got = rules(&webkit_filter_with(&[&list], &sites).unwrap());
         let n = got.len();
-        assert_eq!(
-            got[n - 3],
-            serde_json::from_str::<serde_json::Value>(PING_RULE).unwrap()
-        );
-        assert_eq!(got[n - 2], site_block_rule("a.com"));
-        assert_eq!(got[n - 1], site_block_rule("b.com"));
+        let ping: serde_json::Value = serde_json::from_str(PING_RULE).unwrap();
+        assert_eq!(got[n - 5], ping);
+        assert_eq!(got[n - 4..n - 2], site_block_rules("a.com"));
+        assert_eq!(got[n - 2..], site_block_rules("b.com"));
     }
 
     #[test]
     fn many_blocks_fit_the_cap() {
         let list = valid_list("c");
         let sites: Vec<String> = (0..500).map(|i| format!("s{i}.com")).collect();
-        let got = rules(&webkit_filter_with_capped(&[&list], &sites, 600).unwrap());
-        assert_eq!(got.len(), 600);
-        let tail: Vec<_> = got[got.len() - 500..].to_vec();
+        let got = rules(&webkit_filter_with_capped(&[&list], &sites, 1100).unwrap());
+        assert_eq!(got.len(), 1100);
+        let tail: Vec<_> = got[got.len() - 1000..].to_vec();
         for s in &sites {
-            assert!(tail.contains(&site_block_rule(s)), "{s}");
+            assert!(site_block_rules(s).iter().all(|r| tail.contains(r)), "{s}");
         }
     }
 
