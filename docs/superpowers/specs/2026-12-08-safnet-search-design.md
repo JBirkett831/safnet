@@ -105,10 +105,12 @@ nobody pays for anything.
   guarantees nothing AI-like slips in).
 - Result links go straight to the site, never through an engine's
   redirect.
-- Thumbnails (images, videos, shopping) are outside resources. They are
-  fetched by SafNet's scheme handler via SearXNG's image proxy
-  (`safnet://thumb?…`), so the page itself still loads nothing from
-  outside and the thumbnail hosts don't get SafNet's referrer.
+- Thumbnails (images, videos, shopping) are outside resources. SafNet's
+  scheme handler fetches them itself (`safnet://thumb?url=…`: http/https
+  only, images only, size-capped, no cookies or referrer), so the page
+  itself loads nothing from outside. (Changed from SearXNG's image proxy
+  in planning: its links need the per-machine secret.)
+- Until stages 2 and 3 ship, the Shopping and Maps tabs say "Coming soon."
 - History (Claude's call: keeps today's behaviour): in normal windows a
   search is saved to history and comes back in address-bar suggestions as
   it does now with DuckDuckGo (`records_visit` in src/window.rs needs a
