@@ -1,7 +1,8 @@
 //! Downloads: each one asks where to save (the portal's picker), shows on the
 //! progress bead and in the Downloads panel. The list lives for the app session only.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -102,11 +103,14 @@ pub fn safe_name(suggested: &str) -> String {
     }
 }
 
-/// The session's downloads and their WebKit jobs (same order).
+/// The session's downloads (each with an id) and the WebKit jobs of listed ones.
 #[derive(Default)]
 pub struct Downloads {
-    list: RefCell<Vec<Download>>,
-    jobs: RefCell<Vec<webkit6::Download>>,
+    list: RefCell<Vec<(u64, Download)>>,
+    jobs: RefCell<HashMap<u64, webkit6::Download>>,
+    next_id: Cell<u64>,
+    /// Jobs saving to disk, listed or not.
+    running: Cell<usize>,
     changed: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -115,7 +119,7 @@ impl Downloads {
         Rc::default()
     }
 
-    /// `f` runs whenever the list or a shown percentage changes.
+    /// `f` runs whenever the list, a shown percentage or the running count changes.
     pub fn on_change(&self, f: impl Fn() + 'static) {
         *self.changed.borrow_mut() = Some(Rc::new(f));
     }
@@ -128,7 +132,33 @@ impl Downloads {
     }
 
     pub fn list(&self) -> Vec<Download> {
-        self.list.borrow().clone()
+        self.list.borrow().iter().map(|(_, d)| d.clone()).collect()
+    }
+
+    /// How many downloads are still saving (including ones no longer listed).
+    pub fn running(&self) -> usize {
+        self.running.get()
+    }
+
+    /// Drops the listed downloads `which` picks (a running one goes on saving, unlisted).
+    pub fn forget(&self, which: impl Fn(&Download) -> bool) {
+        let mut gone = Vec::new();
+        self.list.borrow_mut().retain(|(id, d)| {
+            let drop = which(d);
+            if drop {
+                gone.push(*id);
+            }
+            !drop
+        });
+        if gone.is_empty() {
+            return;
+        }
+        let mut jobs = self.jobs.borrow_mut();
+        for id in gone {
+            jobs.remove(&id);
+        }
+        drop(jobs);
+        self.notify();
     }
 
     /// Asks where to save each download of `session` (through the portal's picker).
@@ -144,9 +174,11 @@ impl Downloads {
     }
 
     fn add(self: &Rc<Self>, job: &webkit6::Download, path: PathBuf, private: bool) {
-        let i = {
-            let mut list = self.list.borrow_mut();
-            list.push(Download {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.list.borrow_mut().push((
+            id,
+            Download {
                 name: path
                     .file_name()
                     .map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned()),
@@ -156,13 +188,13 @@ impl Downloads {
                 stop: None,
                 private,
                 seen: false,
-            });
-            list.len() - 1
-        };
-        self.jobs.borrow_mut().push(job.clone());
+            },
+        ));
+        self.jobs.borrow_mut().insert(id, job.clone());
+        self.running.set(self.running.get() + 1);
         let me = Rc::downgrade(self);
         job.connect_estimated_progress_notify(move |job| {
-            update(&me, i, |d| {
+            update(&me, id, |d| {
                 let shown = status(d);
                 d.fraction = job.estimated_progress();
                 status(d) != shown
@@ -175,25 +207,32 @@ impl Downloads {
             } else {
                 Stop::Failed
             };
-            update(&me, i, |d| d.stop.replace(stop).is_none());
+            update(&me, id, |d| d.stop.replace(stop).is_none());
         });
         let me = Rc::downgrade(self);
         job.connect_finished(move |_| {
-            // Also emitted after "failed".
-            update(&me, i, |d| {
-                if d.stop.is_some() {
-                    return false;
+            // Also emitted after "failed", once per job.
+            let Some(m) = me.upgrade() else { return };
+            m.running.set(m.running.get().saturating_sub(1));
+            let listed = update(&me, id, |d| {
+                if d.stop.is_none() {
+                    d.done = true;
+                    d.fraction = 1.0;
                 }
-                d.done = true;
-                d.fraction = 1.0;
                 true
             });
+            if !listed {
+                // The running count still changed.
+                m.notify();
+            }
         });
         self.notify();
     }
 
     pub fn cancel(&self, i: usize) {
-        if let Some(job) = self.jobs.borrow().get(i) {
+        let id = self.list.borrow().get(i).map(|(id, _)| *id);
+        let job = id.and_then(|id| self.jobs.borrow().get(&id).cloned());
+        if let Some(job) = job {
             job.cancel();
         }
     }
@@ -213,13 +252,13 @@ impl Downloads {
     }
 
     fn path(&self, i: usize) -> Option<PathBuf> {
-        self.list.borrow().get(i).and_then(|d| d.path.clone())
+        self.list.borrow().get(i).and_then(|(_, d)| d.path.clone())
     }
 
     /// The panel showed `private` (or normal) downloads: ended ones need no bead.
     pub fn mark_seen(&self, private: bool) {
         let mut changed = false;
-        for d in self.list.borrow_mut().iter_mut() {
+        for (_, d) in self.list.borrow_mut().iter_mut() {
             if d.private == private && !d.running() && !d.seen {
                 d.seen = true;
                 changed = true;
@@ -231,13 +270,22 @@ impl Downloads {
     }
 }
 
-/// Changes download `i`; `f` says whether anything shown changed.
-fn update(me: &Weak<Downloads>, i: usize, f: impl FnOnce(&mut Download) -> bool) {
-    let Some(me) = me.upgrade() else { return };
-    let changed = me.list.borrow_mut().get_mut(i).is_some_and(f);
+/// Changes download `id` if it's still listed; `f` says whether anything shown changed.
+/// True when it notified.
+fn update(me: &Weak<Downloads>, id: u64, f: impl FnOnce(&mut Download) -> bool) -> bool {
+    let Some(me) = me.upgrade() else {
+        return false;
+    };
+    let changed = me
+        .list
+        .borrow_mut()
+        .iter_mut()
+        .find(|(i, _)| *i == id)
+        .is_some_and(|(_, d)| f(d));
     if changed {
         me.notify();
     }
+    changed
 }
 
 /// The save dialog for `job` (WebKit waits until a destination is set or it's cancelled).
@@ -340,6 +388,31 @@ mod tests {
         assert_eq!(bead(&ended, false), Some(1.0));
         ended.iter_mut().for_each(|d| d.seen = true);
         assert_eq!(bead(&ended, false), None);
+    }
+
+    #[test]
+    fn forget_drops_the_picked_downloads() {
+        let list = Downloads::new();
+        let mut p = dl(0.5, false, None);
+        p.private = true;
+        for (id, d) in [dl(1.0, true, None), p, dl(0.2, false, None)]
+            .into_iter()
+            .enumerate()
+        {
+            list.list.borrow_mut().push((id as u64, d));
+        }
+        let told = Rc::new(Cell::new(0));
+        let t = told.clone();
+        list.on_change(move || t.set(t.get() + 1));
+        list.forget(|d| d.private);
+        assert_eq!(list.list().len(), 2);
+        assert!(list.list().iter().all(|d| !d.private));
+        assert_eq!(told.get(), 1);
+        list.forget(|d| !d.running());
+        assert_eq!(list.list(), [dl(0.2, false, None)]);
+        // nothing picked: no change to tell
+        list.forget(|_| false);
+        assert_eq!(told.get(), 2);
     }
 
     #[test]

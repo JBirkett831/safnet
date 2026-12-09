@@ -188,7 +188,7 @@ impl BrowserWindow {
     }
 
     fn debug(&self, what: &str) {
-        if std::env::var_os("SAFNET_DEBUG").is_some() {
+        if crate::app::debugging() {
             let tabs = self.tabs.borrow();
             let urls: Vec<&str> = tabs.list().iter().map(|t| t.url.as_str()).collect();
             eprintln!(

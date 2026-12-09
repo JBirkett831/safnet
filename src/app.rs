@@ -91,6 +91,11 @@ pub fn session_policies(
     }
 }
 
+/// SAFNET_DEBUG logging (tab URLs, site names): debug builds only.
+pub fn debugging() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SAFNET_DEBUG").is_some()
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -163,6 +168,8 @@ pub struct App {
     /// Launches waiting for startup (stored filter, interrupted cleanup).
     queued: RefCell<Option<Vec<Launch>>>,
     cleaning: Cell<bool>,
+    /// Keeps the app running while a download saves, even with no window open.
+    download_hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 
 impl App {
@@ -197,6 +204,7 @@ impl App {
             next_number: Cell::new(0),
             queued: RefCell::new(Some(Vec::new())),
             cleaning: Cell::new(false),
+            download_hold: RefCell::new(None),
         })
     }
 
@@ -215,6 +223,14 @@ impl App {
         let me = Rc::downgrade(self);
         self.downloads.on_change(move || {
             if let Some(app) = me.upgrade() {
+                let running = app.downloads.running() > 0;
+                let mut hold = app.download_hold.borrow_mut();
+                if running && hold.is_none() {
+                    *hold = Some(app.gtk.hold());
+                } else if !running {
+                    hold.take();
+                }
+                drop(hold);
                 for w in app.windows.borrow().iter() {
                     w.chrome.downloads_changed();
                 }
@@ -338,12 +354,18 @@ impl App {
     }
 
     pub fn window_closed(self: &Rc<Self>, number: usize) {
-        let was_normal = {
+        let closed = {
             let mut windows = self.windows.borrow_mut();
             let i = windows.iter().position(|w| w.number == number);
-            i.is_some_and(|i| !windows.remove(i).private)
+            i.map(|i| windows.remove(i).private)
         };
-        if was_normal && !self.windows.borrow().iter().any(|w| !w.private) {
+        let Some(was_private) = closed else { return };
+        let left = |private: bool| self.windows.borrow().iter().any(|w| w.private == private);
+        if was_private {
+            if !left(true) {
+                self.reset_private();
+            }
+        } else if !left(false) {
             // Keep running until the cleanup is done (or times out).
             let hold = Rc::new(RefCell::new(Some(self.gtk.hold())));
             let h = hold.clone();
@@ -354,6 +376,27 @@ impl App {
                 hold.borrow_mut().take();
             });
         }
+    }
+
+    /// The last private window closed: the private session forgets everything, so the
+    /// next private window starts clean.
+    fn reset_private(&self) {
+        if let Some(manager) = self.sessions.private.website_data_manager() {
+            if let Some(icons) = manager.favicon_database() {
+                icons.clear();
+            }
+            manager.clear(
+                WebsiteDataTypes::ALL,
+                glib::TimeSpan::from_seconds(0),
+                gio::Cancellable::NONE,
+                |r| match r {
+                    Err(e) => eprintln!("safnet: forgetting the private session: {e}"),
+                    Ok(()) if debugging() => eprintln!("safnet: private session reset"),
+                    Ok(()) => {}
+                },
+            );
+        }
+        self.downloads.forget(|d| d.private);
     }
 
     fn set_pref(&self, key: &str, value: &str) {
@@ -501,7 +544,7 @@ impl App {
                 app.set_pref("cleanup_pending", "0");
             }
             app.cleaning.set(false);
-            if std::env::var_os("SAFNET_DEBUG").is_some() {
+            if debugging() {
                 eprintln!("safnet: cleanup done (ok={ok})");
             }
             done();
@@ -517,7 +560,7 @@ impl App {
                 }
             };
             let doomed = forgettable(&all, &kept);
-            if std::env::var_os("SAFNET_DEBUG").is_some() {
+            if debugging() {
                 let names: Vec<_> = doomed.iter().filter_map(|d| d.name()).collect();
                 eprintln!("safnet: cleanup forgets {names:?} of {} sites", all.len());
             }
