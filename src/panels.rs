@@ -12,6 +12,8 @@ pub enum PanelAction {
     Allow(bool),
     /// Keep (true) or stop keeping (false) the current site's sign-in.
     Keep(bool),
+    /// Let (true) or stop letting (false) the current site use the microphone.
+    Mic(bool),
     /// Block (true) or unblock (false) this site.
     Block(String, bool),
     /// Show the blocked sites list.
@@ -39,19 +41,21 @@ pub const SEARCH_CHOICES: [(&str, &str); 4] = [
     ("Brave Search", "brave"),
 ];
 
+pub const MIC_ASKED: &str = "This site asked for the microphone";
 pub const CONFIRM_QUESTION: &str = "Forget all history and sign-ins?";
 pub const DEFAULT_QUESTION: &str = "Make SafNet your default browser?";
 pub const DEFAULT_FAILED: &str = "Couldn't make SafNet the default browser.";
 
 /// The blocked panel's buttons for the current `site` ("" for none); a `blocked`
-/// site only offers to unblock it. Private windows keep no sign-ins, so they get
-/// no keep buttons.
+/// site only offers to unblock it. Private windows save nothing, so they get no
+/// keep or microphone buttons. `mic`: the site may use the microphone.
 pub fn blocked_actions(
     site: &str,
     allowed: bool,
     kept: bool,
     private: bool,
     blocked: bool,
+    mic: bool,
 ) -> Vec<(&'static str, PanelAction)> {
     use PanelAction::*;
     let mut v = Vec::new();
@@ -68,6 +72,11 @@ pub fn blocked_actions(
                 ("Stop keeping me signed in", Keep(false))
             } else {
                 ("Keep me signed in here", Keep(true))
+            });
+            v.push(if mic {
+                ("Stop allowing microphone", Mic(false))
+            } else {
+                ("Allow microphone", Mic(true))
             });
         }
         v.push(("Block this site", Block(site.to_string(), true)));
@@ -133,12 +142,17 @@ fn button(text: &str, act: PanelAction, on: &OnAction) -> gtk::Button {
 }
 
 /// What was blocked on the page (by host) and the site's buttons.
+/// `asked`: the page asked for the microphone and was refused.
 pub fn blocked(
     hosts: &[(String, usize)],
+    asked: bool,
     actions: Vec<(&'static str, PanelAction)>,
     on: OnAction,
 ) -> gtk::Widget {
     let b = list();
+    if asked {
+        b.append(&label(MIC_ASKED, "heading"));
+    }
     b.append(&label(
         if hosts.is_empty() {
             "Nothing blocked on this page"
@@ -349,12 +363,13 @@ mod tests {
 
     #[test]
     fn blocked_buttons_follow_the_site() {
-        let a = blocked_actions("news.com", false, false, false, false);
+        let a = blocked_actions("news.com", false, false, false, false, false);
         assert_eq!(
             labels(&a),
             [
                 "Allow this site",
                 "Keep me signed in here",
+                "Allow microphone",
                 "Block this site",
                 "Blocked sites…",
                 "Search engine…",
@@ -363,18 +378,19 @@ mod tests {
         );
         assert_eq!(a[0].1, Allow(true));
         assert_eq!(a[1].1, Keep(true));
-        assert_eq!(a[2].1, Block("news.com".into(), true));
-        assert_eq!(a[3].1, BlockedSites);
-        assert_eq!(a[4].1, SearchMenu);
-        assert_eq!(a[5].1, Forget);
-        let b = blocked_actions("news.com", true, true, false, false);
+        assert_eq!(a[2].1, Mic(true));
+        assert_eq!(a[3].1, Block("news.com".into(), true));
+        assert_eq!(a[4].1, BlockedSites);
+        assert_eq!(a[5].1, SearchMenu);
+        assert_eq!(a[6].1, Forget);
+        let b = blocked_actions("news.com", true, true, false, false, false);
         assert_eq!(b[0], ("Block on this site again", Allow(false)));
         assert_eq!(b[1], ("Stop keeping me signed in", Keep(false)));
-        let p = blocked_actions("news.com", false, false, true, false);
+        let p = blocked_actions("news.com", false, false, true, false, false);
         assert!(!p.iter().any(|(_, a)| matches!(a, Keep(_))));
         assert_eq!(p[0].1, Allow(true));
         assert!(p.contains(&("Block this site", Block("news.com".into(), true))));
-        let none = blocked_actions("", false, false, false, false);
+        let none = blocked_actions("", false, false, false, false, false);
         assert_eq!(
             labels(&none),
             ["Blocked sites…", "Search engine…", "Forget everything…"]
@@ -382,9 +398,33 @@ mod tests {
     }
 
     #[test]
+    fn mic_button() {
+        let on = blocked_actions("talk.org", false, true, false, false, true);
+        assert_eq!(on[2], ("Stop allowing microphone", Mic(false)));
+    }
+
+    #[test]
+    fn private_has_no_mic_button() {
+        let p = blocked_actions("talk.org", false, false, true, false, false);
+        assert!(!p.iter().any(|(_, a)| matches!(a, Mic(_))));
+    }
+
+    #[test]
+    fn blocked_site_has_no_mic_button() {
+        let b = blocked_actions("bad.com", false, false, false, true, true);
+        assert!(!b.iter().any(|(_, a)| matches!(a, Mic(_))));
+    }
+
+    #[test]
+    fn no_site_no_mic_button() {
+        let n = blocked_actions("", false, false, false, false, false);
+        assert!(!n.iter().any(|(_, a)| matches!(a, Mic(_))));
+    }
+
+    #[test]
     fn a_blocked_site_offers_only_unblock() {
         // Allowing or keeping a site that never loads means nothing.
-        let a = blocked_actions("bad.com", true, true, false, true);
+        let a = blocked_actions("bad.com", true, true, false, true, false);
         assert_eq!(
             labels(&a),
             [

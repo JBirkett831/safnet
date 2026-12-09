@@ -61,6 +61,8 @@ struct Info {
     back: bool,
     forward: bool,
     blocked: usize,
+    /// The page was refused the microphone.
+    asked: bool,
     bookmarked: bool,
     private: bool,
 }
@@ -724,8 +726,9 @@ impl Chrome {
         let allowed = w.allowed_sites().contains(site);
         let kept = w.main_store().kept().contains(site);
         let blocked = w.is_blocked(site);
-        let actions = panels::blocked_actions(site, allowed, kept, w.private, blocked);
-        let widget = panels::blocked(&w.blocked(), actions, self.on_action());
+        let mic = w.main_store().mic_allowed().contains(site);
+        let actions = panels::blocked_actions(site, allowed, kept, w.private, blocked, mic);
+        let widget = panels::blocked(&w.blocked(), w.mic_asked(), actions, self.on_action());
         self.show_popup(Popup::Blocked, widget);
     }
 
@@ -791,6 +794,10 @@ impl Chrome {
         match a {
             PanelAction::Allow(on) => {
                 w.set_allowed(&site, on);
+                self.close_popup();
+            }
+            PanelAction::Mic(on) => {
+                w.set_mic(&site, on);
                 self.close_popup();
             }
             PanelAction::Keep(on) => {
@@ -1035,6 +1042,7 @@ fn gather(w: &BrowserWindow) -> Info {
         back: web.as_ref().is_some_and(|v| v.can_go_back()),
         forward: web.as_ref().is_some_and(|v| v.can_go_forward()),
         blocked: w.blocked().iter().map(|(_, n)| n).sum(),
+        asked: w.mic_asked(),
         bookmarked: w.main_store().is_bookmarked(&url),
         private: w.private,
         url,

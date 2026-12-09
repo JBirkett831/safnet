@@ -261,11 +261,16 @@ impl Chrome {
                     let tl = self.text_layout(&text, 12.0, None);
                     self.label_at(s, &tl, r.x, cy, &with_alpha(c, 0.7));
                 }
-                Badge::Count(_) | Badge::Quiet => {
+                Badge::Count(_) | Badge::Quiet | Badge::Mic => {
+                    let ink = if kind == Badge::Mic {
+                        rgba(STAR_ON)
+                    } else {
+                        rgba(GREEN)
+                    };
                     let dot = if kind == Badge::Quiet {
                         with_alpha(c, 0.3)
                     } else {
-                        rgba(GREEN)
+                        ink
                     };
                     let d = Rect {
                         x: r.x,
@@ -278,7 +283,7 @@ impl Chrome {
                     s.pop();
                     if !text.is_empty() {
                         let tl = self.text_layout(&text, 12.0, None);
-                        self.label_at(s, &tl, r.x + 11.0, cy, &rgba(GREEN));
+                        self.label_at(s, &tl, r.x + 11.0, cy, &ink);
                     }
                 }
             }

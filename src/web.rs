@@ -195,6 +195,13 @@ pub fn set_third_party(session: &NetworkSession, policy: ThirdParty) {
 /// WebKit features (by identifier) we turn off: speculative fetches of pages not visited.
 const FEATURES_OFF: [&str; 2] = ["LinkPrefetch", "SpeculationRulesPrefetch"];
 
+/// Whether a user-media request is granted: only the microphone, alone, for a
+/// site the person allowed. WebKit can't grant part of a request, so asking for
+/// the camera too is refused.
+pub fn user_media_decision(audio: bool, video: bool, site_allowed: bool) -> bool {
+    audio && !video && site_allowed
+}
+
 fn settings() -> Settings {
     let s = Settings::new();
     // DNS prefetching is always off in WebKitGTK 2.54 and its setter, like the
@@ -204,6 +211,9 @@ fn settings() -> Settings {
     s.set_enable_back_forward_navigation_gestures(true);
     // WebRTC on; WebKit hands out mDNS ICE candidates, so local IPs aren't exposed.
     s.set_enable_webrtc(true);
+    // getUserMedia exists only with media streams on (off by default in
+    // WebKitGTK); each request still needs the person's per-site yes.
+    s.set_enable_media_stream(true);
     if let Some(features) = Settings::all_features() {
         for feature in (0..features.length()).filter_map(|i| features.get(i)) {
             if feature
@@ -545,6 +555,15 @@ pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_media_decision_allows_only_the_microphone_of_allowed_sites() {
+        assert!(user_media_decision(true, false, true));
+        // WebKit can't grant half a request: mic + camera is refused.
+        assert!(!user_media_decision(true, true, true));
+        assert!(!user_media_decision(false, true, true));
+        assert!(!user_media_decision(true, false, false));
+    }
 
     #[test]
     fn stopping_navigations_to_blocked_sites() {

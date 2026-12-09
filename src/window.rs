@@ -8,7 +8,7 @@ use std::time::Duration;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use webkit6::prelude::*;
-use webkit6::{BackForwardListItem, LoadEvent, WebView};
+use webkit6::{BackForwardListItem, LoadEvent, UserMediaPermissionRequest, WebView};
 
 use crate::address::{Search, resolve};
 use crate::app::App;
@@ -119,6 +119,11 @@ fn site_of_url(url: &str) -> String {
     host_of(url).map(|h| site_of(&h)).unwrap_or_default()
 }
 
+/// A tab's "asked for the microphone" mark stays while it stays on that site.
+fn asked_mark_kept(asked_site: &str, new_url: &str) -> bool {
+    site_of_url(new_url) == asked_site
+}
+
 /// One tab's web view and what its page reported.
 struct View {
     web: WebView,
@@ -136,6 +141,8 @@ struct View {
     resume: RefCell<Option<Resume>>,
     /// The blocked page is about to load (a stop can be reported twice).
     showing: Cell<bool>,
+    /// The site that was refused the microphone on this tab, while it stays there.
+    mic_asked: RefCell<Option<String>>,
     /// The address of the page last committed: what the view shows.
     committed: RefCell<String>,
 }
@@ -381,6 +388,34 @@ impl BrowserWindow {
     }
 
     /// Keeps (or stops keeping) a site's sign-in; never from a private window.
+    /// Lets `site` use the microphone (or no longer); not saved from private
+    /// windows. Tabs it asked on reload so they can ask again.
+    pub fn set_mic(&self, site: &str, on: bool) {
+        if self.private {
+            return;
+        }
+        if let Err(e) = self.app.store.allow_mic(site, on) {
+            eprintln!("safnet: microphone for {site}: {e}");
+            return;
+        }
+        if on {
+            for view in self.views.borrow().values() {
+                let asked = view.mic_asked.borrow().as_deref() == Some(site);
+                if asked {
+                    view.mic_asked.borrow_mut().take();
+                    view.web.reload();
+                }
+            }
+        }
+        self.chrome.refresh();
+    }
+
+    /// Whether the current tab was refused the microphone.
+    pub fn mic_asked(&self) -> bool {
+        self.current_view()
+            .is_some_and(|v| v.mic_asked.borrow().is_some())
+    }
+
     pub fn set_kept(&self, site: &str, kept: bool) {
         if !self.private
             && let Err(e) = self.app.store.keep(site, kept)
@@ -448,6 +483,7 @@ impl BrowserWindow {
             attempted: RefCell::new(None),
             resume: RefCell::new(None),
             showing: Cell::new(false),
+            mic_asked: RefCell::new(None),
             committed: RefCell::new(String::new()),
         });
         self.connect_view(id, &view);
@@ -621,6 +657,37 @@ impl BrowserWindow {
             }
         });
         let me = self.me.clone();
+        let v = Rc::downgrade(view);
+        web.connect_permission_request(move |web, request| {
+            let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
+                // Location, notifications and the rest: no.
+                request.deny();
+                return true;
+            };
+            let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
+            let site = site_of_url(&uri);
+            // Private windows go by the main store's choices too.
+            let allowed = me
+                .upgrade()
+                .is_some_and(|w| !site.is_empty() && w.app.store.mic_allowed().contains(&site));
+            let audio = media.is_for_audio_device();
+            if web::user_media_decision(audio, media.is_for_video_device(), allowed) {
+                request.allow();
+            } else {
+                request.deny();
+                // Private windows can't allow it, so they don't hint either.
+                if audio
+                    && !site.is_empty()
+                    && let (Some(w), Some(v)) = (me.upgrade(), v.upgrade())
+                    && !w.private
+                {
+                    *v.mic_asked.borrow_mut() = Some(site);
+                    w.chrome.refresh();
+                }
+            }
+            true
+        });
+        let me = self.me.clone();
         web.connect_estimated_load_progress_notify(move |web| {
             if let Some(w) = me.upgrade() {
                 let loading = web.is_loading();
@@ -662,7 +729,16 @@ impl BrowserWindow {
             if event == LoadEvent::Committed
                 && let Some(v) = w.views.borrow().get(&id)
             {
-                *v.committed.borrow_mut() = web.uri().map(|u| u.to_string()).unwrap_or_default();
+                let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
+                let left = v
+                    .mic_asked
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|site| !asked_mark_kept(site, &uri));
+                if left {
+                    v.mic_asked.borrow_mut().take();
+                }
+                *v.committed.borrow_mut() = uri;
             }
             if event == LoadEvent::Finished {
                 let uri = web.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -1049,6 +1125,12 @@ impl BrowserWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asked_mark_follows_site() {
+        assert!(asked_mark_kept("a.org", "https://x.a.org/p"));
+        assert!(!asked_mark_kept("a.org", "https://b.org/"));
+    }
 
     #[test]
     fn zoom_steps_by_ten_percent() {

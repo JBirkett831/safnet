@@ -34,6 +34,13 @@ a site and all its subdomains completely: typed addresses, links, redirects,
 popups, hidden frames and images. SafNet shows a "stopped" page with an
 Unblock button instead.
 
+## Microphone
+
+Sites can't use the microphone until you choose "Allow microphone" in the
+panel by the address bar. When a site asks and isn't allowed, the dot shows
+"mic" and the panel says so; allowing reloads the page so it can ask again.
+The camera, location and notifications are always refused.
+
 ## Building
 
 Needs `gtk4-devel` and `webkitgtk6.0-devel` (Fedora names) and a Rust
