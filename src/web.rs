@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 
 use webkit6::prelude::*;
 use webkit6::{
-    CookieAcceptPolicy, CookiePersistentStorage, NetworkSession, Settings, UserContentFilter,
+    CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision, NetworkSession,
+    PolicyDecision, PolicyDecisionType, ResponsePolicyDecision, Settings, UserContentFilter,
     UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
     WebView,
 };
@@ -147,10 +148,85 @@ pub fn new_view(
     let builder = WebView::builder()
         .settings(&settings())
         .user_content_manager(&content);
-    match related {
+    let view = match related {
         // A related view shares its opener's web process and session.
         Some(opener) => builder.related_view(opener).build(),
         None => builder.network_session(sessions.get(private)).build(),
+    };
+    view.connect_decide_policy(decide_policy);
+    view
+}
+
+/// Schemes the web view handles itself; links to any other go to the system.
+const OWN_SCHEMES: [&str; 8] = [
+    "http",
+    "https",
+    "about",
+    "data",
+    "blob",
+    "safnet",
+    "file",
+    "javascript",
+];
+
+/// Whether a link to `uri` is for another app (mailto:, tel:, …).
+pub fn opens_outside(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid && !OWN_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+}
+
+/// Pages the view can't show are downloaded (WebKit would drop them); links
+/// the person clicked to other schemes open in their app.
+fn decide_policy(_: &WebView, decision: &PolicyDecision, kind: PolicyDecisionType) -> bool {
+    match kind {
+        PolicyDecisionType::Response => {
+            let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
+                return false;
+            };
+            let empty = response
+                .response()
+                .is_some_and(|r| matches!(r.status_code(), 204 | 205));
+            // WebKit shows the rest (or downloads an attachment). A frame's file
+            // can't raise a save dialog by itself.
+            if response.is_mime_type_supported() || empty || !response.is_main_frame_main_resource()
+            {
+                return false;
+            }
+            decision.download();
+            true
+        }
+        PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
+            let Some(action) = decision
+                .downcast_ref::<NavigationPolicyDecision>()
+                .and_then(|d| d.navigation_action())
+            else {
+                return false;
+            };
+            let uri = action
+                .request()
+                .and_then(|r| r.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            if !opens_outside(&uri) {
+                return false;
+            }
+            // Only a click or key press opens another app; a page can't on its own.
+            if action.is_user_gesture() {
+                let ctx = gdk::Display::default().map(|d| d.app_launch_context());
+                if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, ctx.as_ref()) {
+                    eprintln!("safnet: opening {uri}: {e}");
+                }
+            }
+            decision.ignore();
+            true
+        }
+        _ => false,
     }
 }
 
@@ -167,6 +243,38 @@ pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
         content.remove_filter_by_id(FILTER_ID);
         if let Some(filter) = filter {
             content.add_filter(filter);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_schemes_open_outside() {
+        for uri in [
+            "mailto:me@a.org",
+            "tel:+441234",
+            "MAILTO:x@y",
+            "magnet:?xt=urn:btih:abc",
+            "zoommtg://zoom.us/join",
+        ] {
+            assert!(opens_outside(uri), "{uri}");
+        }
+        for uri in [
+            "https://a.org/",
+            "HTTP://a.org",
+            "about:blank",
+            "data:text/html,hi",
+            "blob:https://a.org/1",
+            "safnet://newtab",
+            "file:///home/me/a.html",
+            "javascript:void(0)",
+            "",
+            "no-scheme-here",
+        ] {
+            assert!(!opens_outside(uri), "{uri}");
         }
     }
 }
