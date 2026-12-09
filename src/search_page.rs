@@ -152,6 +152,7 @@ fn results(req: &SearchReq, all: &[Hit], blocked: &HashSet<String>) -> String {
     let shown: Vec<&Hit> = all
         .iter()
         .filter(|h| is_web(&h.url) && blocked_target(&h.url, blocked).is_none())
+        .filter(|h| req.tab != Tab::Images || h.thumb.as_deref().is_some_and(is_web))
         .collect();
     let mut out = String::new();
     if shown.is_empty() {
@@ -164,10 +165,7 @@ fn results(req: &SearchReq, all: &[Hit], blocked: &HashSet<String>) -> String {
         Tab::Images => {
             out.push_str("<div class=\"grid\">\n");
             for (n, h) in shown.iter().enumerate() {
-                let src = match h.thumb.as_deref().filter(|t| is_web(t)) {
-                    Some(t) => thumb_uri(t),
-                    None => thumb_uri(&h.url),
-                };
+                let src = thumb_uri(h.thumb.as_deref().unwrap_or_default());
                 let (src, name, url) = (escape(&src), escape(&h.title), escape(&h.url));
                 out.push_str(&format!(
                     "<a class=\"thumb\" href=\"#i{n}\"><img src=\"{src}\" alt=\"{name}\"></a>\n\
@@ -199,10 +197,10 @@ fn results(req: &SearchReq, all: &[Hit], blocked: &HashSet<String>) -> String {
             }
         }
     }
-    if !all.is_empty() {
+    if !shown.is_empty() {
         out.push_str(&format!(
             "<p><a class=\"more\" href=\"{}\">More results</a></p>\n",
-            escape(&uri(&req.q, req.tab, req.page + 1))
+            escape(&uri(&req.q, req.tab, req.page.saturating_add(1)))
         ));
     }
     out
@@ -369,6 +367,35 @@ mod tests {
             "href=\"{}\">More results</a>",
             escape(&uri("a", Tab::Pages, 3))
         )));
+    }
+
+    #[test]
+    fn page_max_does_not_panic() {
+        let out = page(
+            &req("a", Tab::Pages, u32::MAX),
+            vec![hit("https://a.com")],
+            NONE,
+        );
+        assert!(out.contains("More results"));
+    }
+
+    #[test]
+    fn image_without_thumb_skipped() {
+        let mut h = hit("https://nothumb.com/p");
+        h.thumb = None;
+        let out = page(&req("a", Tab::Images, 1), vec![h], NONE);
+        assert!(!out.contains("nothumb.com") && !out.contains("thumb?url=https%3A%2F%2Fnothumb"));
+        assert!(out.contains("Nothing found for a."));
+    }
+
+    #[test]
+    fn all_filtered_no_more_link() {
+        let out = page(
+            &req("a", Tab::Pages, 1),
+            vec![hit("https://bad.com")],
+            &["bad.com"],
+        );
+        assert!(out.contains("Nothing found for a.") && !out.contains("More results"));
     }
 
     #[test]
