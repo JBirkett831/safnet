@@ -251,22 +251,23 @@ impl Lists {
     }
 }
 
-/// Downloads a filter list.
+/// TLS for our own fetches: rustls with the platform's verifier.
 // rustls deprecates ring's provider only for lacking post-quantum key exchange;
 // ring is chosen to avoid aws-lc (cmake + C toolchain) and OpenSSL.
 #[expect(deprecated)]
+pub fn tls_config() -> TlsConfig {
+    TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .root_certs(RootCerts::PlatformVerifier)
+        .build()
+}
+
+/// Downloads a filter list.
 pub fn fetch(url: &str) -> anyhow::Result<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(tls_config())
         .build()
         .into();
     agent

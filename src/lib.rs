@@ -15,6 +15,7 @@ pub mod shape;
 pub mod site;
 pub mod store;
 pub mod tabs;
+pub mod thumb;
 pub mod web;
 pub mod window;
 

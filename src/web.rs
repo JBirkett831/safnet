@@ -1,5 +1,6 @@
 //! WebKit glue: network sessions, web views with their settings, filter and scripts.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -9,13 +10,17 @@ use webkit6::prelude::*;
 use webkit6::{
     BackForwardListItem, CookieAcceptPolicy, CookiePersistentStorage, NavigationPolicyDecision,
     NavigationType, NetworkSession, PolicyDecision, PolicyDecisionType, ResponsePolicyDecision,
-    Settings, UserContentFilter, UserContentInjectedFrames, UserContentManager, UserScript,
-    UserScriptInjectionTime, WebContext, WebView,
+    Settings, URISchemeRequest, UserContentFilter, UserContentInjectedFrames, UserContentManager,
+    UserScript, UserScriptInjectionTime, WebContext, WebView,
 };
 
 use crate::blocked_page;
+use crate::blocking;
 use crate::newtab;
+use crate::search;
+use crate::search_page::{self, SearchReq};
 use crate::store::Store;
+use crate::thumb;
 
 use crate::privacy::ThirdParty;
 
@@ -60,10 +65,11 @@ impl Sessions {
     }
 }
 
-/// Serves safnet://newtab (the new tab page, with `store`'s bookmarks) and
-/// safnet://blocked to every view: all of them use the default web context,
-/// whichever session they're in.
-pub fn register_newtab(store: Rc<Store>) {
+/// Serves safnet://newtab (the new tab page, with `store`'s bookmarks),
+/// safnet://blocked, safnet://search and safnet://thumb to every view: all of
+/// them use the default web context, whichever session they're in. Searches
+/// and thumbnails are fetched off the main thread.
+pub fn register_pages(store: Rc<Store>) {
     let Some(context) = WebContext::default() else {
         return;
     };
@@ -73,19 +79,84 @@ pub fn register_newtab(store: Rc<Store>) {
     }
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
-        let page = if uri.trim_end_matches('/') == "safnet://newtab" {
-            Some(newtab::html(&store.bookmarks()))
+        if let Some(search) = search_page::parse_uri(&uri) {
+            serve_search(req, search, store.blocked());
+        } else if uri.starts_with("safnet://thumb?") {
+            serve_thumb(req, &uri, store.blocked());
+        } else if uri.trim_end_matches('/') == "safnet://newtab" {
+            finish_html(req, newtab::html(&store.bookmarks()));
+        } else if let Some(site) = blocked_page::page_site(&uri) {
+            finish_html(req, blocked_page::html(&site));
         } else {
-            blocked_page::page_site(&uri).map(|site| blocked_page::html(&site))
-        };
-        if let Some(page) = page {
-            let page = glib::Bytes::from_owned(page.into_bytes());
-            let len = page.len() as i64;
-            let stream = gio::MemoryInputStream::from_bytes(&page);
-            req.finish(&stream, len, Some("text/html"));
-        } else {
-            let mut e = glib::Error::new(gio::IOErrorEnum::NotFound, "No such SafNet page");
-            req.finish_error(&mut e);
+            finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page");
+        }
+    });
+}
+
+fn finish_bytes(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
+    let bytes = glib::Bytes::from_owned(bytes);
+    let len = bytes.len() as i64;
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+    req.finish(&stream, len, Some(content_type));
+}
+
+fn finish_html(req: &URISchemeRequest, page: String) {
+    finish_bytes(req, page.into_bytes(), "text/html");
+}
+
+fn finish_error(req: &URISchemeRequest, code: gio::IOErrorEnum, message: &str) {
+    let mut e = glib::Error::new(code, message);
+    req.finish_error(&mut e);
+}
+
+/// The results page; the service is asked on a worker thread (no network
+/// work for Shopping, Maps or an empty query).
+fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<String>) {
+    if search.tab.category().is_none() || search.q.trim().is_empty() {
+        finish_html(req, search_page::html(&search, None, &blocked));
+        return;
+    }
+    let socket = search::socket_path();
+    let req = req.clone();
+    glib::spawn_future_local(async move {
+        let page = gio::spawn_blocking(move || {
+            let hits = search::query(&socket, &search.q, search.tab, search.page);
+            search_page::html(&search, Some(&hits), &blocked)
+        })
+        .await;
+        match page {
+            Ok(page) => finish_html(&req, page),
+            Err(_) => finish_error(&req, gio::IOErrorEnum::Failed, "Search failed"),
+        }
+    });
+}
+
+/// A thumbnail for the results page, fetched on a worker thread; never from
+/// (or through) a blocked site.
+fn serve_thumb(req: &URISchemeRequest, uri: &str, blocked: HashSet<String>) {
+    let Some(url) = thumb::parse_uri(uri).and_then(|u| thumb::check_url(&u)) else {
+        finish_error(req, gio::IOErrorEnum::InvalidArgument, "Not a web image");
+        return;
+    };
+    if blocking::blocked_target(&url, &blocked).is_some() {
+        finish_error(req, gio::IOErrorEnum::PermissionDenied, "Blocked site");
+        return;
+    }
+    let req = req.clone();
+    glib::spawn_future_local(async move {
+        let image = gio::spawn_blocking(move || {
+            thumb::fetch(&url, |u| blocking::blocked_target(u, &blocked).is_none())
+        })
+        .await;
+        match image {
+            Ok(Ok((bytes, content_type))) => finish_bytes(&req, bytes, &content_type),
+            Ok(Err(e)) => {
+                if crate::app::debugging() {
+                    eprintln!("safnet: thumbnail: {e:#}");
+                }
+                finish_error(&req, gio::IOErrorEnum::Failed, "No thumbnail")
+            }
+            Err(_) => finish_error(&req, gio::IOErrorEnum::Failed, "No thumbnail"),
         }
     });
 }

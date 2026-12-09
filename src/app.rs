@@ -218,7 +218,7 @@ impl App {
         downloads.watch(&sessions.normal, false);
         downloads.watch(&sessions.private, true);
         let store = Rc::new(store);
-        web::register_newtab(store.clone());
+        web::register_pages(store.clone());
         let blocked = RefCell::new(store.blocked());
         Rc::new(App {
             gtk: gtk_app.clone(),
