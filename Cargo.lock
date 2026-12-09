@@ -1183,6 +1183,7 @@ dependencies = [
  "adblock",
  "anyhow",
  "gtk4",
+ "idna",
  "percent-encoding",
  "psl",
  "regex",

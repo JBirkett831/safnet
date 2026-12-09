@@ -23,7 +23,8 @@ pub fn site_of(host: &str) -> String {
     }
 }
 
-/// The lowercased host of an authority-style URL, without userinfo or port.
+/// The lowercased host of an authority-style URL, without userinfo, port or a
+/// trailing dot (`bad.com.` is `bad.com`).
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
@@ -33,11 +34,14 @@ pub fn host_of(url: &str) -> Option<String> {
     } else {
         authority.split(':').next()?
     };
+    let host = host.strip_suffix('.').unwrap_or(host);
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The site for text typed or pasted by the user: a bare host or a URL.
-/// None for empty text, spaces inside, or a name with no dot (except `localhost`).
+/// The site for text typed or pasted by the user: a bare host or a URL, with
+/// Unicode names in their ASCII (punycode) form, as WebKit's URLs have them.
+/// None for empty text, spaces inside, a name with no dot (except `localhost`),
+/// a name IDNA refuses, or a public suffix itself (`co.uk`, `github.io`).
 pub fn site_of_input(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || text.contains(char::is_whitespace) {
@@ -48,7 +52,10 @@ pub fn site_of_input(text: &str) -> Option<String> {
     } else {
         host_of(&format!("x://{text}"))?
     };
-    (host == "localhost" || host.contains('.')).then(|| site_of(&host))
+    // The URL deny list refuses what a URL's host can't hold (controls, `%`, …).
+    let host = idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL).ok()?;
+    let named = host.contains('.') && psl::domain(host.as_bytes()).is_some();
+    (host == "localhost" || host.parse::<IpAddr>().is_ok() || named).then(|| site_of(&host))
 }
 
 #[cfg(test)]
@@ -88,5 +95,33 @@ mod tests {
         );
         assert_eq!(host_of("https://u:p@a.org?x=1").as_deref(), Some("a.org"));
         assert_eq!(host_of("about:blank"), None);
+        // A trailing dot names the same host.
+        assert_eq!(host_of("http://bad.com./").as_deref(), Some("bad.com"));
+        assert_eq!(
+            host_of("https://www.bad.com.:443/").as_deref(),
+            Some("www.bad.com")
+        );
+        assert_eq!(host_of("http://[::1]:80/").as_deref(), Some("[::1]"));
+    }
+
+    #[test]
+    fn input_trailing_dot_suffixes_and_unicode() {
+        let s = |t| site_of_input(t);
+        assert_eq!(s("bad.com.").as_deref(), Some("bad.com"));
+        // A public suffix is not a site.
+        for no in ["co.uk", "github.io", "com", "uk."] {
+            assert_eq!(s(no), None, "{no}");
+        }
+        assert_eq!(s("me.github.io").as_deref(), Some("me.github.io"));
+        assert_eq!(s("printer.lan").as_deref(), Some("printer.lan"));
+        assert_eq!(s("10.0.0.1").as_deref(), Some("10.0.0.1"));
+        // Unicode names are kept as WebKit's URLs have them (punycode).
+        assert_eq!(s("bücher.de").as_deref(), Some("xn--bcher-kva.de"));
+        assert_eq!(
+            s("https://www.Bücher.de/x").as_deref(),
+            Some("xn--bcher-kva.de")
+        );
+        // A name IDNA refuses.
+        assert_eq!(s("a\u{2}b.com"), None);
     }
 }

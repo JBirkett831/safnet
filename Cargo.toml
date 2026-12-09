@@ -10,6 +10,7 @@ adblock = { version = "0.13", default-features = false, features = ["content-blo
 anyhow = "1.0.105"
 gtk = { version = "0.11", package = "gtk4", features = ["v4_14"] }
 percent-encoding = "2"
+idna = "1"
 psl = "2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -86,7 +86,8 @@ fn webkit_filter_with_capped(
 }
 
 /// Two rules (WebKit has no alternation, so one ends at a delimiter, one at the end) that
-/// block every load from `site` and its subdomains, whatever the resource type.
+/// block every load from `site` and its subdomains, whatever the resource type, with
+/// or without a trailing dot on the host (`bad.com.` is `bad.com`).
 pub fn site_block_rules(site: &str) -> [serde_json::Value; 2] {
     let mut escaped = String::new();
     for c in site.chars() {
@@ -96,7 +97,7 @@ pub fn site_block_rules(site: &str) -> [serde_json::Value; 2] {
         escaped.push(c);
     }
     let prefix = format!("^[a-z][a-z0-9+.-]*://([^/?#@]*@)?([^/:@]*\\.)?{escaped}");
-    [format!("{prefix}[:/?#]"), format!("{prefix}$")].map(|filter| {
+    [format!("{prefix}\\.?[:/?#]"), format!("{prefix}\\.?$")].map(|filter| {
         serde_json::json!({
             "trigger": {"url-filter": filter},
             "action": {"type": "block"},
@@ -310,6 +311,11 @@ mod tests {
             "wss://a.b.example.com",
             "https://evil.net@example.com/",
             "https://user:pw@example.com/",
+            // A trailing dot names the same host.
+            "http://example.com./",
+            "https://www.example.com.:443/",
+            "https://example.com.",
+            "https://example.com.?q",
         ] {
             assert!(matches(yes), "{yes}");
         }
@@ -319,6 +325,8 @@ mod tests {
             "https://evil.net/?u=example.com",
             "https://exampleXcom/",
             "https://example.com@evil.net/",
+            "https://example.com..evil.net/",
+            "https://example.com.x/",
         ] {
             assert!(!matches(no), "{no}");
         }
@@ -359,6 +367,13 @@ mod tests {
             blocked_target("https://x.example.com/a", &set).as_deref(),
             Some("example.com")
         );
+        for dot in ["http://example.com./", "https://www.example.com.:443/"] {
+            assert_eq!(
+                blocked_target(dot, &set).as_deref(),
+                Some("example.com"),
+                "{dot}"
+            );
+        }
         for no in [
             "about:blank",
             "safnet://newtab",
