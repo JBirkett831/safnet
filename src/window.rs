@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -192,6 +193,9 @@ pub struct BrowserWindow {
     pub overlay: gtk::Overlay,
     pub stack: gtk::Stack,
     pub chrome: Chrome,
+    /// A still of the page that was showing, over a new tab until it has drawn
+    /// (a new view shows blank, or garbage on some GPUs, for its first frames).
+    cover: RefCell<Option<(TabId, gtk::Picture)>>,
     pub tabs: RefCell<Tabs>,
     views: RefCell<HashMap<TabId, Rc<View>>>,
     /// The window's own store: the app's, or an in-memory one for private windows
@@ -234,6 +238,7 @@ impl BrowserWindow {
             overlay,
             stack,
             chrome,
+            cover: RefCell::new(None),
             tabs: RefCell::new(Tabs::new()),
             views: RefCell::new(HashMap::new()),
             store,
@@ -415,6 +420,7 @@ impl BrowserWindow {
     /// Opens a tab; `related` is the opener when a page asked for it (WebKit then loads it).
     fn open_tab(&self, url: &str, after_current: bool, related: Option<&WebView>) -> WebView {
         let id = self.tabs.borrow_mut().open(url, after_current);
+        self.cover_until_drawn(id);
         let web = self.add_view(id, related);
         self.show_current();
         web
@@ -663,6 +669,7 @@ impl BrowserWindow {
                     }
                 }
                 w.debug(&format!("loaded {uri}"));
+                w.uncover_when_drawn(id, web);
             }
         });
         let me = self.me.clone();
@@ -820,7 +827,72 @@ impl BrowserWindow {
         }
     }
 
+    /// Covers the page area with a still of what it shows now, until tab `id`
+    /// has drawn (`uncover`), or half a second at most.
+    fn cover_until_drawn(&self, id: TabId) {
+        self.uncover(None);
+        let Some(old) = self.stack.visible_child() else {
+            return;
+        };
+        let still = gtk::WidgetPaintable::new(Some(&old)).current_image();
+        let picture = gtk::Picture::for_paintable(&still);
+        picture.set_content_fit(gtk::ContentFit::Fill);
+        picture.set_can_shrink(true);
+        picture.set_can_target(false);
+        // Over the pages, under the bar.
+        picture.insert_before(&self.overlay, Some(&self.chrome));
+        *self.cover.borrow_mut() = Some((id, picture));
+        let me = self.me.clone();
+        glib::timeout_add_local_once(Duration::from_millis(500), move || {
+            if let Some(w) = me.upgrade() {
+                w.uncover(Some(id));
+            }
+        });
+    }
+
+    /// Takes the cover away: for tab `only`, or whichever it is.
+    fn uncover(&self, only: Option<TabId>) {
+        let mut cover = self.cover.borrow_mut();
+        if cover
+            .as_ref()
+            .is_some_and(|(id, _)| only.is_none_or(|o| o == *id))
+            && let Some((_, picture)) = cover.take()
+        {
+            picture.unparent();
+        }
+    }
+
+    /// Tab `id` finished loading under the cover: off after two more frames, so
+    /// what it drew is on screen.
+    fn uncover_when_drawn(&self, id: TabId, web: &WebView) {
+        if !self.cover.borrow().as_ref().is_some_and(|(c, _)| *c == id) {
+            return;
+        }
+        let me = self.me.clone();
+        let frames = Cell::new(0);
+        web.add_tick_callback(move |_, _| {
+            frames.set(frames.get() + 1);
+            if frames.get() < 2 {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(w) = me.upgrade() {
+                w.uncover(Some(id));
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
     fn show_current(&self) {
+        let current = self.tabs.borrow().current().map(|t| t.id);
+        if self
+            .cover
+            .borrow()
+            .as_ref()
+            .is_some_and(|(c, _)| Some(*c) != current)
+        {
+            // Switched away from the covered tab.
+            self.uncover(None);
+        }
         if let Some(view) = self.current_view() {
             self.stack.set_visible_child(&view.web);
             view.web.grab_focus();
