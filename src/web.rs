@@ -147,12 +147,34 @@ pub enum Stop {
     Show,
 }
 
-/// Whether a navigation to `uri` is surely the page's own, not a frame's: back,
-/// forward and reload move only the page (and a page-cache restore makes no
-/// request the filter could stop); a view already showing `uri` (`view_uri`)
-/// is loading a typed address or following the page's own redirect.
-pub fn page_navigation(view_uri: Option<&str>, uri: &str, kind: NavigationType) -> bool {
-    matches!(kind, NavigationType::BackForward | NavigationType::Reload) || view_uri == Some(uri)
+/// Whether a navigation to `uri` is surely the page's own, not a frame's. A view
+/// already showing `uri` (`view_uri`) is loading a typed address or following
+/// the page's own redirect. A back/forward or reload to an address in the view's
+/// `history` (its current, back and forward items) moves the page itself (and a
+/// page-cache restore makes no request the filter could stop); WebKit gives a
+/// frame its page's load type too, so a frame's address, not in the history,
+/// doesn't count.
+pub fn page_navigation(
+    view_uri: Option<&str>,
+    history: &[String],
+    uri: &str,
+    kind: NavigationType,
+) -> bool {
+    view_uri == Some(uri)
+        || (matches!(kind, NavigationType::BackForward | NavigationType::Reload)
+            && history.iter().any(|h| h == uri))
+}
+
+/// The addresses of `view`'s current, back and forward history items.
+fn history_around(view: &WebView) -> Vec<String> {
+    let Some(list) = view.back_forward_list() else {
+        return Vec::new();
+    };
+    [list.current_item(), list.back_item(), list.forward_item()]
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.uri().map(|u| u.to_string()))
+        .collect()
 }
 
 /// WebKit doesn't say whether a navigation is the page's or a frame's, so a
@@ -288,10 +310,12 @@ fn decide_policy(
             }
             if let Some((site, covered)) = guard.check(view, &uri) {
                 let new_window = kind == PolicyDecisionType::NewWindowAction;
-                let page = page_navigation(from.as_deref(), &uri, action.navigation_type());
+                let kind_of = action.navigation_type();
+                let history = history_around(view);
+                let page = page_navigation(from.as_deref(), &history, &uri, kind_of);
                 let what = stop(new_window, page, covered, action.is_user_gesture());
                 if crate::app::debugging() {
-                    eprintln!("safnet: {kind:?} to blocked {uri}: {what:?}");
+                    eprintln!("safnet: {kind:?} ({kind_of:?}) to blocked {uri}: {what:?}");
                 }
                 match what {
                     Stop::Pass => return false,
@@ -364,22 +388,26 @@ mod tests {
 
     #[test]
     fn history_and_typed_loads_are_the_pages_own() {
+        use NavigationType::*;
         let target = "https://bad.com/x";
         let other = Some("https://ok.org/");
-        // Back/forward and reload only move the page itself (and may restore it
-        // from the page cache, which no filter sees).
-        assert!(page_navigation(other, target, NavigationType::BackForward));
-        assert!(page_navigation(other, target, NavigationType::Reload));
+        let history = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let page_back = history(&["https://ok.org/", target]);
+        let no_back = history(&["https://ok.org/", "https://ok.org/a"]);
+        // Back/forward and reload to a page in the view's history move the page
+        // itself (and may restore it from the page cache, which no filter sees).
+        assert!(page_navigation(other, &page_back, target, BackForward));
+        assert!(page_navigation(other, &page_back, target, Reload));
+        // A frame loaded again with its page (WebKit gives it the page's load
+        // type) is not in the page's history: never the page's own.
+        assert!(!page_navigation(other, &no_back, target, BackForward));
+        assert!(!page_navigation(other, &no_back, target, Reload));
         // A typed address or the page's own redirect: the view already shows it.
-        assert!(page_navigation(Some(target), target, NavigationType::Other));
-        // Anything else may be a frame's.
-        assert!(!page_navigation(other, target, NavigationType::Other));
-        assert!(!page_navigation(other, target, NavigationType::LinkClicked));
-        assert!(!page_navigation(
-            None,
-            target,
-            NavigationType::FormSubmitted
-        ));
+        assert!(page_navigation(Some(target), &no_back, target, Other));
+        // Anything else may be a frame's, even with the address in history.
+        assert!(!page_navigation(other, &page_back, target, Other));
+        assert!(!page_navigation(other, &page_back, target, LinkClicked));
+        assert!(!page_navigation(None, &page_back, target, FormSubmitted));
     }
 
     #[test]
