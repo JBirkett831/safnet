@@ -38,6 +38,18 @@ pub fn address_parts(url: &str) -> (String, String) {
     (host.to_string(), path.trim_end_matches('/').to_string())
 }
 
+/// What the field holds when editing the address: the query on a search page,
+/// nothing on other safnet pages, the URL otherwise.
+pub fn bar_text(url: &str) -> String {
+    if let Some(q) = crate::search_page::query_of(url) {
+        q
+    } else if url.starts_with("safnet://") {
+        String::new()
+    } else {
+        url.to_string()
+    }
+}
+
 /// `s` cut to `max` characters, ending in "…" when cut.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -334,6 +346,18 @@ pub fn ink(t: Tone) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bar_shows_query() {
+        assert_eq!(
+            address_parts("safnet://search?q=rust%20gtk"),
+            (String::new(), String::new())
+        );
+        assert_eq!(bar_text("safnet://search?q=rust%20gtk"), "rust gtk");
+        assert_eq!(bar_text("safnet://search?q=a&tab=images"), "a");
+        assert_eq!(bar_text("safnet://newtab"), "");
+        assert_eq!(bar_text("https://a.org/x?y=1"), "https://a.org/x?y=1");
+    }
+
     use super::*;
     use crate::outline::{BEAD_R, Outline, layout};
 

@@ -32,7 +32,8 @@ pub enum PanelAction {
 }
 
 /// The search engines offered, with their `search` pref values.
-pub const SEARCH_CHOICES: [(&str, &str); 3] = [
+pub const SEARCH_CHOICES: [(&str, &str); 4] = [
+    ("SafNet search", "safnet"),
     ("DuckDuckGo", "ddg"),
     ("Startpage", "startpage"),
     ("Brave Search", "brave"),
@@ -215,18 +216,25 @@ pub fn blocked_sites(sites: &[String], on: OnAction) -> gtk::Widget {
     b.upcast()
 }
 
+/// The engine buttons' labels, with "✓ " on the current one (no pref is SafNet search).
+pub fn search_labels(pref: Option<&str>) -> Vec<String> {
+    let current = pref.unwrap_or("safnet");
+    SEARCH_CHOICES
+        .iter()
+        .map(|(name, value)| {
+            let mark = if current == *value { "✓ " } else { "" };
+            format!("{mark}{name}")
+        })
+        .collect()
+}
+
 /// The search engine choice; `pref` is the current `search` pref.
 pub fn search(pref: Option<&str>, on: OnAction) -> gtk::Widget {
     let b = list();
     b.append(&label("Search engine", "heading"));
-    let current = pref.unwrap_or("ddg");
-    for (name, value) in SEARCH_CHOICES {
-        let mark = if current == value { "✓ " } else { "" };
-        b.append(&button(
-            &format!("{mark}{name}"),
-            PanelAction::Search(value.to_string()),
-            &on,
-        ));
+    let current = pref.unwrap_or("safnet");
+    for ((_, value), label) in SEARCH_CHOICES.iter().zip(search_labels(pref)) {
+        b.append(&button(&label, PanelAction::Search(value.to_string()), &on));
     }
     let custom = gtk::Entry::builder()
         .placeholder_text("Custom: https://…?q=%s")
@@ -387,6 +395,14 @@ mod tests {
             ]
         );
         assert_eq!(a[0].1, Block("bad.com".into(), false));
+    }
+
+    #[test]
+    fn no_pref_marks_safnet_search() {
+        assert_eq!(search_labels(None)[0], "✓ SafNet search");
+        assert_eq!(search_labels(None)[1], "DuckDuckGo");
+        assert_eq!(search_labels(Some("ddg"))[0], "SafNet search");
+        assert_eq!(search_labels(Some("ddg"))[1], "✓ DuckDuckGo");
     }
 
     #[test]

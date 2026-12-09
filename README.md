@@ -18,6 +18,14 @@ hides them).
 - Private windows (Ctrl+Shift+P) save nothing and start fresh each time.
 - No telemetry, no accounts, no sync, no remote search suggestions.
 
+## Search
+
+Typing words in the address bar uses SafNet search. It runs on a local
+SearXNG service (package `safnet-search`) on your own machine: there is no
+Safyre server. Results are merged from several engines (Bing, Brave,
+DuckDuckGo, Mojeek), there are no AI answers, and blocked sites are never
+shown. Other engines can be chosen in "Search engine…".
+
 ## Blocking sites
 
 "Block this site" in the panel by the address bar (or "Blocked sites…") stops

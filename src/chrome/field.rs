@@ -22,11 +22,7 @@ impl Chrome {
         let url = self.imp().st.borrow().info.url.clone();
         let text = self.text();
         text.set_placeholder_text(Some("Search or type a URL"));
-        text.set_text(if url.starts_with("safnet://") {
-            ""
-        } else {
-            &url
-        });
+        text.set_text(&bar_text(&url));
         {
             let mut st = self.st();
             st.mode = Mode::Edit;

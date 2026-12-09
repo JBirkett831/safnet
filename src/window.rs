@@ -39,9 +39,12 @@ pub fn zoomed(level: f64, a: Action) -> Option<f64> {
     Some(((next * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX))
 }
 
-/// Whether a finished load goes into history.
+/// Whether a finished load goes into history: web pages and SafNet searches.
 pub fn records_visit(private: bool, url: &str) -> bool {
-    !private && (url.starts_with("https://") || url.starts_with("http://"))
+    !private
+        && (url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("safnet://search?"))
 }
 
 /// Blocked hosts to show for a page: none when the filter wasn't on it.
@@ -958,6 +961,8 @@ mod tests {
         assert!(records_visit(false, "http://a.org"));
         assert!(!records_visit(true, "https://a.org/x"));
         assert!(!records_visit(false, "safnet://newtab"));
+        assert!(records_visit(false, "safnet://search?q=x"));
+        assert!(!records_visit(true, "safnet://search?q=x"));
         assert!(!records_visit(false, "about:blank"));
         assert!(!records_visit(false, "data:text/html,hi"));
         assert!(!records_visit(false, ""));
