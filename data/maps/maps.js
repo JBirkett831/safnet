@@ -182,6 +182,113 @@
     }, 1000);
   });
 
+  // Save this region: estimate, ask, save, then show progress in the list.
+  const saveBtn = document.getElementById('save');
+  if (saveBtn && !isPrivate) {
+    const confirmBox = document.getElementById('confirm');
+    const confirmText = document.getElementById('confirm-text');
+    const yes = document.getElementById('confirm-yes');
+    const no = document.getElementById('confirm-no');
+    const panel = document.getElementById('saved');
+    const rows = document.getElementById('regions');
+    let pending = null;
+    let timer = null;
+
+    function bounds() {
+      const b = map.getBounds();
+      const lat = (v) => Math.max(-85.06, Math.min(85.06, v));
+      return [Math.max(-180, b.getWest()), lat(b.getSouth()), Math.min(180, b.getEast()), lat(b.getNorth())]
+        .map((v) => v.toFixed(5)).join(',');
+    }
+
+    function ask(text, canSave) {
+      confirmText.textContent = text;
+      yes.hidden = !canSave;
+      
+      confirmBox.hidden = false;
+      saveBtn.hidden = true;
+    }
+    function closeAsk() {
+      confirmBox.hidden = true;
+      saveBtn.hidden = false;
+      pending = null;
+    }
+
+    saveBtn.addEventListener('click', () => {
+      const bbox = bounds();
+      fetch('safnet://maps/region/estimate?bbox=' + bbox)
+        .then((r) => r.json())
+        .then((e) => {
+          if (e.too_big || !e.text) {
+            pending = null;
+            ask('Zoom in to save a smaller area.', false);
+          } else {
+            pending = bbox;
+            ask(e.text, true);
+          }
+        })
+        .catch(() => ask('Zoom in to save a smaller area.', false));
+    });
+    no.addEventListener('click', closeAsk);
+    yes.addEventListener('click', () => {
+      const bbox = pending;
+      closeAsk();
+      if (!bbox) return;
+      const q = document.querySelector('input[name=q]');
+      let name = q ? q.value.trim() : '';
+      if (!name) name = 'Saved ' + new Date().toISOString().slice(0, 10);
+      const params = new URLSearchParams({ bbox: bbox, name: name });
+      fetch('safnet://maps/region/save?' + params.toString())
+        .then(refresh)
+        .catch(() => {});
+    });
+
+    function render(list) {
+      rows.textContent = '';
+      panel.hidden = list.length === 0;
+      for (const g of list) {
+        const li = document.createElement('li');
+        const nameBtn = document.createElement('button');
+        nameBtn.type = 'button';
+        nameBtn.className = 'name';
+        const b = document.createElement('b');
+        b.textContent = g.name;
+        const prog = document.createElement('span');
+        prog.textContent = g.done + '/' + g.tiles;
+        nameBtn.append(b, prog);
+        nameBtn.addEventListener('click', () => {
+          const [w, s, e, n] = g.bbox;
+          map.fitBounds([[w, s], [e, n]], { padding: 40 });
+        });
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'remove';
+        x.textContent = '\u00d7';
+        x.setAttribute('aria-label', 'Remove ' + g.name);
+        x.addEventListener('click', () => {
+          fetch('safnet://maps/region/remove?id=' + encodeURIComponent(g.id))
+            .then(refresh)
+            .catch(() => {});
+        });
+        li.append(nameBtn, x);
+        rows.appendChild(li);
+      }
+    }
+
+    // Polled once a second only while a download is running.
+    function refresh() {
+      clearTimeout(timer);
+      return fetch('safnet://maps/region/list')
+        .then((r) => r.json())
+        .then((d) => {
+          render(d.regions || []);
+          if ((d.regions || []).some((g) => g.running)) timer = setTimeout(refresh, 1000);
+        })
+        .catch(() => {});
+    }
+    refresh();
+  }
+
   window.safnetMaps = {
     show: function (lon, lat, id) {
       const at = [lon, lat];

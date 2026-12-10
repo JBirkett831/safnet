@@ -27,6 +27,15 @@ Safyre server. Results are merged from several engines (Bing, Brave,
 DuckDuckGo, Mojeek), there are no AI answers, and blocked sites are never
 shown. Other engines can be chosen in "Search engine…".
 
+## Maps
+
+The Maps tab draws the map from OpenFreeMap (OpenMapTiles data, ©
+OpenStreetMap contributors). Place search goes through the local SafNet
+search service, and place details come from Nominatim. SafNet fetches all of
+it itself; the page never contacts anyone. "Save this region" keeps the
+current area for offline use in `~/.local/share/safnet/maps/regions`
+(`$XDG_DATA_HOME/safnet/maps/regions`). Private windows save nothing.
+
 ## Blocking sites
 
 "Block this site" in the panel by the address bar (or "Blocked sites…") stops

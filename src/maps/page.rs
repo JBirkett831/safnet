@@ -18,6 +18,13 @@ const DEFS: &str = "<svg class=\"defs\" width=\"0\" height=\"0\" aria-hidden=\"t
 <stop offset=\"1\" stop-color=\"#222222\" stop-opacity=\".95\"/>\
 </radialGradient></defs></svg>";
 
+/// The save button and the saved-regions panel (normal pages only).
+const SAVE: &str = "<div class=\"save\"><button type=\"button\" id=\"save\">Save this region</button>\
+<div id=\"confirm\" hidden><span id=\"confirm-text\"></span>\
+<button type=\"button\" id=\"confirm-yes\">Save</button>\
+<button type=\"button\" id=\"confirm-no\">Cancel</button></div>\
+<section id=\"saved\" hidden><h2>Saved regions</h2><ul id=\"regions\"></ul></section></div>\n";
+
 /// JSON that is safe inside `<script type="application/json">`: it can't
 /// close the element, and stays valid JavaScript.
 pub fn script_json(v: &Value) -> String {
@@ -121,7 +128,7 @@ pub fn html(
          <form action=\"safnet://search\"><input type=\"search\" name=\"q\" value=\"{q}\" \
          placeholder=\"Search places\"><input type=\"hidden\" name=\"tab\" value=\"maps\"></form>\n\
          <nav>\n{tabs}</nav>\n<p class=\"credit\">{CREDIT}</p>\n</header>\n\
-         <div class=\"stage\"><div id=\"map\"></div>\n{side}</div>\n{DEFS}\n\
+         <div class=\"stage\"><div id=\"map\"></div>\n{side}{save}</div>\n{DEFS}\n\
          <script type=\"application/json\" id=\"safnet-view\">{view}</script>\n\
          <script type=\"application/json\" id=\"safnet-places\">{rows}</script>\n\
          <script src=\"safnet://maps/maplibre-gl.js\"></script>\n\
@@ -130,6 +137,7 @@ pub fn html(
         csp = super::CSP,
         title = title(&req.q),
         private = if private { " data-private=\"1\"" } else { "" },
+        save = if private { "" } else { SAVE },
         q = escape(&req.q),
         tabs = tabs(req),
         view = script_json(&start_view(req, found, last)),
@@ -303,6 +311,16 @@ mod tests {
         assert!(!out.contains("Nothing found") && !out.contains("answering"));
         assert!(out.contains("<div id=\"map\">"));
         assert!(!out.contains("Coming soon."));
+    }
+
+    #[test]
+    fn page_has_save_button_unless_private() {
+        let normal = html(&req("a"), None, false, None);
+        assert!(normal.contains("Save this region"));
+        assert!(normal.contains("Saved regions"));
+        let private = html(&req("a"), None, true, None);
+        assert!(!private.contains("Save this region"));
+        assert!(!private.contains("Saved regions"));
     }
 
     #[test]

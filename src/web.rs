@@ -181,6 +181,7 @@ fn serve_maps(
                 }
             });
         }
+        MapsReq::Region(r) => serve_region(req, r, tiles),
         MapsReq::Spike => finish_html(req, maps::SPIKE_HTML.replace("{CSP}", maps::CSP)),
         MapsReq::SpikeJs => finish_bytes(req, maps::SPIKE_JS.into(), "text/javascript"),
         MapsReq::SpikeGeojson => finish_bytes(req, maps::SPIKE_GEOJSON.into(), "application/json"),
@@ -188,6 +189,79 @@ fn serve_maps(
             finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page")
         }
     }
+}
+
+/// Saved regions: only from a normal Maps page; the work runs off the main
+/// thread.
+fn serve_region(req: &URISchemeRequest, r: maps::RegionReq, tiles: &Arc<maps::tiles::Source>) {
+    use maps::RegionReq;
+    let view = req.web_view();
+    let uri = view.as_ref().and_then(|v| v.uri());
+    if !maps::endpoint_allowed(uri.as_deref(), maps::Endpoint::Region)
+        || !maps::region_allowed(is_private(view.as_ref()))
+    {
+        finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
+        return;
+    }
+    if let RegionReq::Estimate(b) = &r {
+        let json = match maps::regions::estimate(b) {
+            Ok(e) => serde_json::json!({
+                "tiles": e.tiles,
+                "bytes": e.bytes,
+                "text": maps::estimate_text(e),
+            }),
+            Err(_) => serde_json::json!({"too_big": true}),
+        };
+        finish_map_data(
+            req,
+            glib::Bytes::from_owned(json.to_string().into_bytes()),
+            "application/json",
+        );
+        return;
+    }
+    let (req, regions) = (req.clone(), tiles.regions().clone());
+    glib::spawn_future_local(async move {
+        let work = gio::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
+            Ok(match r {
+                RegionReq::Estimate(_) => None,
+                RegionReq::Save { bbox, name } => {
+                    Some(serde_json::json!({"id": regions.start(&name, bbox)?}))
+                }
+                RegionReq::List => {
+                    let list: Vec<_> = regions
+                        .list()
+                        .into_iter()
+                        .map(|g| {
+                            serde_json::json!({
+                                "id": g.id,
+                                "name": g.name,
+                                "tiles": g.tiles,
+                                "done": g.done,
+                                "bytes": g.bytes,
+                                "running": regions.is_running(&g.id),
+                                "bbox": [g.bbox.west, g.bbox.south, g.bbox.east, g.bbox.north],
+                            })
+                        })
+                        .collect();
+                    Some(serde_json::json!({"regions": list}))
+                }
+                RegionReq::Remove(id) => {
+                    regions.remove(&id)?;
+                    None
+                }
+            })
+        })
+        .await;
+        match work {
+            Ok(Ok(Some(json))) => finish_map_data(
+                &req,
+                glib::Bytes::from_owned(json.to_string().into_bytes()),
+                "application/json",
+            ),
+            Ok(Ok(None)) => finish_no_content(&req),
+            other => map_failed(&req, other.map(|r| r.map(drop))),
+        }
+    });
 }
 
 /// A Maps page's selection: checked, answered with 204, then done by the

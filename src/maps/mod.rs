@@ -50,6 +50,77 @@ pub enum MapsReq {
     },
     /// The place page `safnet://place?id=<id>`.
     Place(OsmId),
+    /// Saving map regions for offline use.
+    Region(RegionReq),
+}
+
+/// What the Maps page asks of saved regions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegionReq {
+    Estimate(regions::Bbox),
+    Save { bbox: regions::Bbox, name: String },
+    List,
+    Remove(String),
+}
+
+/// Region names are cut to this many characters.
+const MAX_NAME: usize = 80;
+
+/// Whether a view may save or list regions: private ones never.
+pub fn region_allowed(private: bool) -> bool {
+    !private
+}
+
+/// The confirm line for saving a region.
+pub fn estimate_text(e: regions::Estimate) -> String {
+    let mb = ((e.bytes as f64 / 1_000_000.0).round() as u64).max(1);
+    format!("Save about {mb} MB ({} map pieces)?", e.tiles)
+}
+
+/// `west,south,east,north` inside the map's ranges.
+fn bbox(s: &str) -> Option<regions::Bbox> {
+    let n: Vec<f64> = s
+        .split(',')
+        .map(|x| x.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<_>>()?;
+    let [west, south, east, north] = n[..] else {
+        return None;
+    };
+    let ok = west >= -180.0
+        && east <= 180.0
+        && west < east
+        && south >= -85.06
+        && north <= 85.06
+        && south < north;
+    ok.then_some(regions::Bbox {
+        west,
+        south,
+        east,
+        north,
+    })
+}
+
+fn region_req(path: &str) -> Option<RegionReq> {
+    if path == "list" {
+        return Some(RegionReq::List);
+    }
+    if let Some(q) = path.strip_prefix("estimate?") {
+        let q = query(q, &["bbox"])?;
+        return bbox(q.get("bbox")?).map(RegionReq::Estimate);
+    }
+    if let Some(q) = path.strip_prefix("save?") {
+        let q = query(q, &["bbox", "name"])?;
+        return Some(RegionReq::Save {
+            bbox: bbox(q.get("bbox")?)?,
+            name: q.get("name")?.trim().chars().take(MAX_NAME).collect(),
+        });
+    }
+    if let Some(q) = path.strip_prefix("remove?") {
+        let q = query(q, &["id"])?;
+        let id = q.get("id")?;
+        return (!id.is_empty() && id.len() <= 64).then(|| RegionReq::Remove(id.clone()));
+    }
+    None
 }
 
 /// A place the person picked on the Maps page; `x`, `y` are the CSS px of
@@ -236,6 +307,9 @@ pub fn parse(uri: &str) -> Option<MapsReq> {
     if let Some(q) = path.strip_prefix("act?") {
         return act_req(q);
     }
+    if let Some(r) = path.strip_prefix("region/") {
+        return region_req(r).map(MapsReq::Region);
+    }
     if path == "tiles.json" {
         return Some(MapsReq::TileJson);
     }
@@ -377,6 +451,69 @@ mod tests {
         ] {
             assert_eq!(parse(&format!("safnet://maps/{bad}")), None, "{bad}");
         }
+    }
+
+    fn region(q: &str) -> Option<RegionReq> {
+        match parse(&format!("safnet://maps/region/{q}")) {
+            Some(MapsReq::Region(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn region_endpoints_parse() {
+        let b = regions::Bbox {
+            west: -2.7,
+            south: 51.4,
+            east: -2.5,
+            north: 51.5,
+        };
+        assert_eq!(
+            region("estimate?bbox=-2.7,51.4,-2.5,51.5"),
+            Some(RegionReq::Estimate(b))
+        );
+        assert_eq!(region("list"), Some(RegionReq::List));
+        assert_eq!(
+            region("remove?id=r1-0"),
+            Some(RegionReq::Remove("r1-0".into()))
+        );
+        for bad in [
+            "estimate?bbox=2,51.4,-2,51.5",
+            "estimate?bbox=NaN,1,2,3",
+            "estimate?bbox=0,0,inf,3",
+            "estimate?bbox=-181,0,2,3",
+            "estimate?bbox=0,0,181,3",
+            "estimate?bbox=0,-86,2,3",
+            "estimate?bbox=0,0,2,86",
+            "estimate?bbox=0,5,2,3",
+            "estimate?bbox=0,0,2",
+            "estimate",
+            "save?bbox=0,0,2,3",
+            "remove?id=",
+            "remove",
+            "list?x=1",
+            "other",
+        ] {
+            assert_eq!(region(bad), None, "{bad}");
+        }
+        let long = "x".repeat(200);
+        match region(&format!("save?bbox=0,0,2,3&name={long}")) {
+            Some(RegionReq::Save { name, .. }) => assert_eq!(name.chars().count(), 80),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn private_view_cannot_save() {
+        assert!(region_allowed(false));
+        assert!(!region_allowed(true));
+    }
+
+    #[test]
+    fn estimate_copy() {
+        let t = |tiles, bytes| estimate_text(regions::Estimate { tiles, bytes });
+        assert_eq!(t(240, 12_000_000), "Save about 12 MB (240 map pieces)?");
+        assert_eq!(t(3, 48_000), "Save about 1 MB (3 map pieces)?");
     }
 
     #[test]

@@ -228,6 +228,11 @@ impl Regions {
         out
     }
 
+    /// Whether `id` still has a download going.
+    pub fn is_running(&self, id: &str) -> bool {
+        self.jobs().contains_key(id)
+    }
+
     /// Start saving `b` as `name`; returns the new region's id at once.
     pub fn start(&self, name: &str, b: Bbox) -> anyhow::Result<String> {
         let est = estimate(&b)?;
