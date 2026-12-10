@@ -2,6 +2,7 @@
 //! resources except thumbnails the browser itself serves.
 
 use crate::blocking::blocked_target;
+use crate::maps::MapView;
 use crate::newtab::escape;
 use crate::search::{Hit, Tab};
 use crate::site::{host_of, site_of_input};
@@ -23,11 +24,13 @@ const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchReq {
     pub q: String,
     pub tab: Tab,
     pub page: u32,
+    /// Where the Maps tab's map looks.
+    pub at: Option<MapView>,
 }
 
 fn enc(s: &str) -> String {
@@ -53,6 +56,7 @@ pub fn parse_uri(uri: &str) -> Option<SearchReq> {
         q: String::new(),
         tab: Tab::Pages,
         page: 1,
+        at: None,
     };
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -67,6 +71,7 @@ pub fn parse_uri(uri: &str) -> Option<SearchReq> {
                     .filter(|p| *p >= 1)
                     .unwrap_or(1)
             }
+            "at" => req.at = MapView::parse(&dec(v)),
             _ => {}
         }
     }
@@ -86,6 +91,11 @@ pub fn uri(q: &str, tab: Tab, page: u32) -> String {
     out
 }
 
+/// The Maps tab looking at `at`.
+pub fn uri_at(q: &str, at: MapView) -> String {
+    format!("{}&at={at}", uri(q, Tab::Maps, 1))
+}
+
 /// The query of a search address, for the address bar.
 pub fn query_of(url: &str) -> Option<String> {
     parse_uri(url).map(|r| r.q).filter(|q| !q.is_empty())
@@ -100,18 +110,17 @@ fn is_web(url: &str) -> bool {
     l.starts_with("https://") || l.starts_with("http://")
 }
 
-/// `None` hits means Shopping/Maps or an empty query.
-pub fn html(
-    req: &SearchReq,
-    hits: Option<&anyhow::Result<Vec<Hit>>>,
-    blocked: &HashSet<String>,
-) -> String {
-    let q = escape(&req.q);
-    let title = if req.q.trim().is_empty() {
+/// The page title for `q`, escaped.
+pub(crate) fn title(q: &str) -> String {
+    if q.trim().is_empty() {
         "SafNet search".to_string()
     } else {
-        format!("{q} — SafNet search")
-    };
+        format!("{} — SafNet search", escape(q))
+    }
+}
+
+/// The tab row's links, keeping the query.
+pub(crate) fn tabs(req: &SearchReq) -> String {
     let mut tabs = String::new();
     for (tab, label) in TABS {
         let cur = if tab == req.tab {
@@ -124,11 +133,21 @@ pub fn html(
             escape(&uri(&req.q, tab, 1))
         ));
     }
+    tabs
+}
+
+/// `None` hits means Shopping or an empty query. The Maps tab is
+/// [`crate::maps::page::html`].
+pub fn html(
+    req: &SearchReq,
+    hits: Option<&anyhow::Result<Vec<Hit>>>,
+    blocked: &HashSet<String>,
+) -> String {
+    let q = escape(&req.q);
+    let title = title(&req.q);
+    let tabs = tabs(req);
     let body = match hits {
         _ if req.tab == Tab::Shopping => "<p class=\"note\">Coming soon.</p>\n".to_string(),
-        _ if req.tab == Tab::Maps && !matches!(hits, Some(Err(_))) => {
-            "<p class=\"note\">Coming soon.</p>\n".to_string()
-        }
         None => String::new(),
         Some(Err(_)) => format!(
             "<p class=\"note\">SafNet search isn't answering right now.</p>\n\
@@ -231,6 +250,7 @@ mod tests {
             q: q.into(),
             tab,
             page,
+            at: None,
         }
     }
     fn page(r: &SearchReq, h: Vec<Hit>, blocked: &[&str]) -> String {
@@ -435,17 +455,38 @@ mod tests {
 
     #[test]
     fn coming_soon() {
-        for tab in [Tab::Shopping, Tab::Maps] {
-            assert!(html(&req("a", tab, 1), None, &HashSet::new()).contains("Coming soon."));
-        }
+        assert!(html(&req("a", Tab::Shopping, 1), None, &HashSet::new()).contains("Coming soon."));
     }
 
     #[test]
-    fn maps_error_is_shown() {
-        let err = Err(anyhow::anyhow!("down"));
-        let out = html(&req("a", Tab::Maps, 1), Some(&err), &HashSet::new());
-        assert!(out.contains("SafNet search isn't answering right now."));
-        assert!(!out.contains("Coming soon."));
+    fn uri_at_round_trips() {
+        let at = MapView {
+            lon: -2.59,
+            lat: 51.45,
+            zoom: 13.5,
+        };
+        assert_eq!(
+            uri_at("cafe bristol", at),
+            "safnet://search?q=cafe%20bristol&tab=maps&at=-2.590000,51.450000,13.50"
+        );
+        for q in ["", "a&b=c", "naïve café"] {
+            let r = parse_uri(&uri_at(q, at)).unwrap();
+            assert_eq!(
+                (r.q.as_str(), r.tab, r.page, r.at),
+                (q, Tab::Maps, 1, Some(at))
+            );
+        }
+        assert_eq!(
+            parse_uri("safnet://search?q=a&tab=maps&at=-2.59%2C51.45%2C13.5")
+                .unwrap()
+                .at,
+            Some(at)
+        );
+        assert_eq!(
+            parse_uri("safnet://search?q=a&tab=maps&at=1,2").unwrap().at,
+            None
+        );
+        assert_eq!(parse_uri("safnet://search?q=a&tab=maps").unwrap().at, None);
     }
 
     #[test]

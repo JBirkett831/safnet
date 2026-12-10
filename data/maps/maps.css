@@ -1,0 +1,109 @@
+/* The SafNet Maps page: Paper map, glass list, glass drops. Greys only. */
+:root { color-scheme: light; }
+html, body { margin: 0; height: 100%; }
+body {
+  display: flex;
+  flex-direction: column;
+  background: #fafaf8;
+  color: #111111;
+  font: 14px/1.45 system-ui, sans-serif;
+}
+a { color: inherit; text-decoration: none; }
+header { padding: 14px 20px 6px; }
+form { max-width: 720px; margin: 0 auto 10px; }
+input[type=search] {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  font-size: 15px;
+  color: inherit;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 999px;
+  outline: none;
+  background: linear-gradient(#ffffff, #f1f1f1);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+input[type=search]:focus { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 2px 8px rgba(0, 0, 0, 0.22); }
+nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.credit { margin: 6px 0 0; text-align: center; font-size: 11px; color: #777777; }
+nav a {
+  padding: 4px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #f1f1f1 55%, #e2e2e2 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+nav a:hover, nav a:focus-visible { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 2px 7px rgba(0, 0, 0, 0.2); outline: none; }
+nav a[aria-current=page] { background: #dcdcdc; box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.2); }
+
+.stage { position: relative; flex: 1; min-height: 0; }
+#map { position: absolute; inset: 0; background: #fafaf8; }
+
+/* The list: a glass column over the map's left side. */
+aside {
+  position: absolute;
+  z-index: 3;
+  /* Inside the drop's rounded outline, clear of the bar at the bottom. */
+  top: 6%;
+  left: 7%;
+  bottom: 20%;
+  width: 280px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 22px;
+  background: rgba(250, 250, 250, 0.72);
+  backdrop-filter: blur(14px);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 2px 12px rgba(0, 0, 0, 0.16);
+}
+aside:has(> .note) { bottom: auto; }
+.note { margin: 6px 10px; color: #555555; }
+#places { list-style: none; margin: 0; padding: 0; }
+#places button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+}
+#places button:hover, #places button:focus-visible { background: rgba(0, 0, 0, 0.05); outline: none; }
+#places button[aria-pressed=true] { background: #e4e4e4; box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.18); }
+#places b { display: block; font-weight: 600; }
+#places span { display: block; font-size: 12px; color: #666666; }
+
+/* Place drops: a small glass drop; selected, a drop standing on its point. */
+.defs { position: absolute; width: 0; height: 0; }
+.drop { width: 16px; height: 16px; cursor: pointer; }
+.drop svg { position: absolute; overflow: visible; }
+.drop .dot { left: 0; top: 0; }
+.drop .pin { display: none; left: -12px; top: -40px; filter: drop-shadow(0 3px 3px rgba(0, 0, 0, 0.25)); }
+.drop.selected { z-index: 1; }
+.drop.selected .dot { display: none; }
+.drop.selected .pin { display: block; }
+
+/* Ripple: three 1 px rings out to 48 px, 120 ms apart. */
+.ripple { position: absolute; z-index: 2; width: 0; height: 0; pointer-events: none; }
+.ripple span {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  box-sizing: border-box;
+  border: 1px solid #111111;
+  border-radius: 50%;
+  opacity: 0;
+  animation: ripple 600ms ease-out forwards;
+}
+.ripple span:nth-child(2) { animation-delay: 120ms; }
+.ripple span:nth-child(3) { animation-delay: 240ms; }
+@keyframes ripple {
+  from { left: 0; top: 0; width: 0; height: 0; opacity: 0.6; }
+  to { left: -48px; top: -48px; width: 96px; height: 96px; opacity: 0; }
+}

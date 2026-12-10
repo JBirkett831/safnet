@@ -2,6 +2,7 @@
 
 pub mod glyphs;
 pub mod net;
+pub mod page;
 pub mod places;
 pub mod tiles;
 
@@ -10,6 +11,8 @@ use percent_encoding::percent_decode_str;
 const MAPLIBRE_JS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.js");
 const MAPLIBRE_CSS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.css");
 const STYLE_JSON: &[u8] = include_bytes!("../../data/maps/style.json");
+const MAPS_JS: &[u8] = include_bytes!("../../data/maps/maps.js");
+const MAPS_CSS: &[u8] = include_bytes!("../../data/maps/maps.css");
 
 /// The Maps page policy: scripts and data only from `safnet:`, MapLibre's
 /// worker from a blob.
@@ -20,15 +23,45 @@ pub const SPIKE_HTML: &str = include_str!("spike.html");
 pub const SPIKE_JS: &str = include_str!("spike.js");
 pub const SPIKE_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[-0.2,51.45],[0.0,51.45],[0.0,51.55],[-0.2,51.55],[-0.2,51.45]]]}}]}"#;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum MapsReq {
     Asset(&'static str),
+    View(MapView),
     TileJson,
     Tile(TileReq),
     Glyphs { stack: String, range: String },
     Spike,
     SpikeJs,
     SpikeGeojson,
+}
+
+/// Where a map looks: `lon,lat,zoom`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapView {
+    pub lon: f64,
+    pub lat: f64,
+    pub zoom: f64,
+}
+
+impl MapView {
+    /// `lon,lat,zoom` inside the map's ranges; anything else is None.
+    pub fn parse(s: &str) -> Option<MapView> {
+        let n: Vec<f64> = s
+            .split(',')
+            .map(|x| x.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        let [lon, lat, zoom] = n[..] else {
+            return None;
+        };
+        let ok = lon.abs() <= 180.0 && lat.abs() <= 85.06 && (0.0..=22.0).contains(&zoom);
+        ok.then_some(MapView { lon, lat, zoom })
+    }
+}
+
+impl std::fmt::Display for MapView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.6},{:.6},{:.2}", self.lon, self.lat, self.zoom)
+    }
 }
 
 /// A map tile number: zoom 0 to 14, x and y inside that zoom's grid.
@@ -84,9 +117,19 @@ pub fn parse(uri: &str) -> Option<MapsReq> {
     if let Some(g) = path.strip_prefix("glyphs/") {
         return glyph_req(g);
     }
-    if let Some(name) = ["maplibre-gl.js", "maplibre-gl.css", "style.json"]
-        .into_iter()
-        .find(|n| *n == path)
+    if let Some(at) = path.strip_prefix("view?at=") {
+        let at = percent_decode_str(at).decode_utf8().ok()?;
+        return MapView::parse(&at).map(MapsReq::View);
+    }
+    if let Some(name) = [
+        "maplibre-gl.js",
+        "maplibre-gl.css",
+        "style.json",
+        "maps.js",
+        "maps.css",
+    ]
+    .into_iter()
+    .find(|n| *n == path)
     {
         return Some(MapsReq::Asset(name));
     }
@@ -107,6 +150,8 @@ pub fn asset(name: &str) -> Option<(&'static [u8], &'static str)> {
         "maplibre-gl.js" => Some((MAPLIBRE_JS, "text/javascript")),
         "maplibre-gl.css" => Some((MAPLIBRE_CSS, "text/css")),
         "style.json" => Some((STYLE_JSON, "application/json")),
+        "maps.js" => Some((MAPS_JS, "text/javascript")),
+        "maps.css" => Some((MAPS_CSS, "text/css")),
         _ => None,
     }
 }
@@ -397,6 +442,61 @@ mod tests {
             }
         }
         assert!(n >= 4);
+    }
+
+    #[test]
+    fn map_view_parse() {
+        let v = MapView::parse("-2.59,51.45,13").unwrap();
+        assert_eq!((v.lon, v.lat, v.zoom), (-2.59, 51.45, 13.0));
+        assert_eq!(v.to_string(), "-2.590000,51.450000,13.00");
+        for ok in ["180,85.06,22", "-180,-85.06,0", " 1 , 2 , 3 "] {
+            assert!(MapView::parse(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "NaN",
+            "NaN,1,1",
+            "1,NaN,1",
+            "inf,1,1",
+            "1,2",
+            "1,2,3,4",
+            "180.1,0,1",
+            "0,85.07,1",
+            "0,-85.07,1",
+            "0,0,22.1",
+            "0,0,-1",
+            "",
+            "a,b,c",
+        ] {
+            assert_eq!(MapView::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn view_endpoint_parses() {
+        assert_eq!(
+            parse("safnet://maps/view?at=-2.59,51.45,13"),
+            Some(MapsReq::View(MapView {
+                lon: -2.59,
+                lat: 51.45,
+                zoom: 13.0
+            }))
+        );
+        assert_eq!(
+            parse("safnet://maps/view?at=-2.59%2C51.45%2C13"),
+            Some(MapsReq::View(MapView {
+                lon: -2.59,
+                lat: 51.45,
+                zoom: 13.0
+            }))
+        );
+        for bad in ["view", "view?at=1,2", "view?at=1,2,3&x=1", "view?x=1,2,3"] {
+            assert_eq!(parse(&format!("safnet://maps/{bad}")), None, "{bad}");
+        }
+        assert_eq!(
+            parse("safnet://maps/maps.js"),
+            Some(MapsReq::Asset("maps.js"))
+        );
+        assert_eq!(asset("maps.css").unwrap().1, "text/css");
     }
 
     #[test]

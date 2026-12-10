@@ -20,6 +20,17 @@ pub type Fetch = Box<dyn Fn(&str) -> anyhow::Result<Vec<u8>> + Send + Sync>;
 /// The TileJSON for the page (tile template pointing at `safnet:`) and the
 /// upstream tile template, or an error unless every upstream template is on
 /// OpenFreeMap and has `{z}/{x}/{y}`.
+const PAGE_KEYS: [&str; 8] = [
+    "tilejson",
+    "tiles",
+    "vector_layers",
+    "bounds",
+    "minzoom",
+    "maxzoom",
+    "center",
+    "name",
+];
+
 pub fn rewrite_tilejson(json: &str) -> anyhow::Result<(String, String)> {
     let mut doc: Value = serde_json::from_str(json).context("TileJSON isn't JSON")?;
     let templates = doc["tiles"]
@@ -34,6 +45,10 @@ pub fn rewrite_tilejson(json: &str) -> anyhow::Result<(String, String)> {
     }
     let upstream = templates[0].as_str().unwrap_or_default().to_string();
     doc["tiles"] = json!([PAGE_TEMPLATE]);
+    // Only what MapLibre needs: upstream `attribution` is HTML the page would show.
+    if let Some(o) = doc.as_object_mut() {
+        o.retain(|k, _| PAGE_KEYS.contains(&k.as_str()));
+    }
     Ok((doc.to_string(), upstream))
 }
 
@@ -124,6 +139,32 @@ mod tests {
         assert_eq!(page_tiles(FIXTURE), json!([up]));
         assert!(up.starts_with(UPSTREAM));
         assert!(!page.contains("tiles.openfreemap.org"));
+    }
+
+    #[test]
+    fn page_tilejson_keeps_only_known_keys() {
+        let (page, _) = rewrite_tilejson(FIXTURE).unwrap();
+        let page: Value = serde_json::from_str(&page).unwrap();
+        let mut keys: Vec<&str> = page
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "bounds",
+                "center",
+                "maxzoom",
+                "minzoom",
+                "name",
+                "tilejson",
+                "tiles",
+                "vector_layers"
+            ]
+        );
     }
 
     #[test]

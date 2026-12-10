@@ -86,9 +86,9 @@ pub fn register_pages(store: Rc<Store>) {
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
         if let Some(page) = maps::parse(&uri) {
-            serve_maps(req, page, &tiles);
+            serve_maps(req, page, &tiles, &store);
         } else if let Some(search) = search_page::parse_uri(&uri) {
-            serve_search(req, search, store.blocked());
+            serve_search(req, search, &store);
         } else if uri.starts_with("safnet://thumb?") {
             serve_thumb(req, &uri, store.blocked());
         } else if uri.trim_end_matches('/') == "safnet://newtab" {
@@ -103,16 +103,33 @@ pub fn register_pages(store: Rc<Store>) {
 
 /// Tiles and the TileJSON are fetched on a worker thread; a failure is an
 /// error reply (MapLibre leaves that tile blank).
-fn serve_maps(req: &URISchemeRequest, page: MapsReq, tiles: &Arc<maps::tiles::Source>) {
+fn serve_maps(
+    req: &URISchemeRequest,
+    page: MapsReq,
+    tiles: &Arc<maps::tiles::Source>,
+    store: &Store,
+) {
     match page {
+        MapsReq::View(at) => {
+            let view = req.web_view();
+            let uri = view.as_ref().and_then(|v| v.uri());
+            if !maps::endpoint_allowed(uri.as_deref(), maps::Endpoint::View) {
+                finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
+                return;
+            }
+            if !is_private(view.as_ref()) {
+                let _ = store.set_pref("maps_view", &at.to_string());
+            }
+            finish_no_content(req);
+        }
         MapsReq::Asset(name) => match maps::asset(name) {
             Some((bytes, content_type)) => {
-                finish_glib_bytes(req, glib::Bytes::from_static(bytes), content_type)
+                finish_map_data(req, glib::Bytes::from_static(bytes), content_type)
             }
             None => finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page"),
         },
         MapsReq::Glyphs { stack, range } => match maps::glyphs::get(&stack, &range) {
-            Some(bytes) => finish_glib_bytes(
+            Some(bytes) => finish_map_data(
                 req,
                 glib::Bytes::from_static(bytes),
                 "application/x-protobuf",
@@ -123,7 +140,11 @@ fn serve_maps(req: &URISchemeRequest, page: MapsReq, tiles: &Arc<maps::tiles::So
             let (req, tiles) = (req.clone(), tiles.clone());
             glib::spawn_future_local(async move {
                 match gio::spawn_blocking(move || tiles.tilejson()).await {
-                    Ok(Ok(json)) => finish_bytes(&req, json.into_bytes(), "application/json"),
+                    Ok(Ok(json)) => finish_map_data(
+                        &req,
+                        glib::Bytes::from_owned(json.into_bytes()),
+                        "application/json",
+                    ),
                     other => map_failed(&req, other.map(|r| r.map(drop))),
                 }
             });
@@ -132,7 +153,11 @@ fn serve_maps(req: &URISchemeRequest, page: MapsReq, tiles: &Arc<maps::tiles::So
             let (req, tiles) = (req.clone(), tiles.clone());
             glib::spawn_future_local(async move {
                 match gio::spawn_blocking(move || tiles.tile(tile)).await {
-                    Ok(Ok(bytes)) => finish_bytes(&req, bytes, "application/x-protobuf"),
+                    Ok(Ok(bytes)) => finish_map_data(
+                        &req,
+                        glib::Bytes::from_owned(bytes),
+                        "application/x-protobuf",
+                    ),
                     other => map_failed(&req, other.map(|r| r.map(drop))),
                 }
             });
@@ -179,6 +204,45 @@ fn finish_thumb(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
     req.finish_with_response(&response);
 }
 
+/// Map data for the Maps page, which lives at `safnet://search`: another
+/// origin than `safnet://maps`, so the reply names it for CORS.
+fn finish_map_data(req: &URISchemeRequest, bytes: glib::Bytes, content_type: &str) {
+    let len = bytes.len() as i64;
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+    finish_map_response(
+        req,
+        &URISchemeResponse::new(&stream, len),
+        200,
+        content_type,
+    );
+}
+
+/// An empty 204 reply, for the page's fire-and-forget requests.
+fn finish_no_content(req: &URISchemeRequest) {
+    let stream = gio::MemoryInputStream::new();
+    finish_map_response(req, &URISchemeResponse::new(&stream, 0), 204, "text/plain");
+}
+
+fn finish_map_response(
+    req: &URISchemeRequest,
+    response: &URISchemeResponse,
+    status: u32,
+    content_type: &str,
+) {
+    response.set_status(status, None);
+    response.set_content_type(content_type);
+    let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
+    headers.append("Access-Control-Allow-Origin", "safnet://search");
+    response.set_http_headers(headers);
+    req.finish_with_response(response);
+}
+
+/// Whether `view` is in the private session; unknown counts as private.
+fn is_private(view: Option<&WebView>) -> bool {
+    view.and_then(|v| v.network_session())
+        .is_none_or(|s| s.is_ephemeral())
+}
+
 fn finish_html(req: &URISchemeRequest, page: String) {
     finish_bytes(req, page.into_bytes(), "text/html");
 }
@@ -190,7 +254,12 @@ fn finish_error(req: &URISchemeRequest, code: gio::IOErrorEnum, message: &str) {
 
 /// The results page; the service is asked on a worker thread (no network
 /// work for Shopping or an empty query).
-fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<String>) {
+fn serve_search(req: &URISchemeRequest, search: SearchReq, store: &Store) {
+    if search.tab == search::Tab::Maps {
+        serve_map_search(req, search, store);
+        return;
+    }
+    let blocked = store.blocked();
     if search.tab.category().is_none() || search.q.trim().is_empty() {
         finish_html(req, search_page::html(&search, None, &blocked));
         return;
@@ -199,27 +268,48 @@ fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<Stri
     let req = req.clone();
     glib::spawn_future_local(async move {
         let page = gio::spawn_blocking(move || {
-            let hits = if search.tab == search::Tab::Maps {
-                // Task 6 renders the places; until then only errors show.
-                search::query_json_starting(
-                    &socket,
-                    &search.q,
-                    search.tab,
-                    search.page,
-                    search::start_service,
-                )
-                .and_then(|json| maps::places::parse(&json))
-                .map(|_| Vec::new())
-            } else {
-                search::query_starting(
-                    &socket,
-                    &search.q,
-                    search.tab,
-                    search.page,
-                    search::start_service,
-                )
-            };
+            let hits = search::query_starting(
+                &socket,
+                &search.q,
+                search.tab,
+                search.page,
+                search::start_service,
+            );
             search_page::html(&search, Some(&hits), &blocked)
+        })
+        .await;
+        match page {
+            Ok(page) => finish_html(&req, page),
+            Err(_) => finish_error(&req, gio::IOErrorEnum::Failed, "Search failed"),
+        }
+    });
+}
+
+/// The Maps tab: the map alone for an empty query, else the places from the
+/// service (asked on a worker thread). A private page gets no last view.
+fn serve_map_search(req: &URISchemeRequest, search: SearchReq, store: &Store) {
+    let private = is_private(req.web_view().as_ref());
+    let last = (!private)
+        .then(|| store.pref("maps_view"))
+        .flatten()
+        .and_then(|s| maps::MapView::parse(&s));
+    if search.q.trim().is_empty() {
+        finish_html(req, maps::page::html(&search, None, private, last));
+        return;
+    }
+    let socket = search::socket_path();
+    let req = req.clone();
+    glib::spawn_future_local(async move {
+        let page = gio::spawn_blocking(move || {
+            let places = search::query_json_starting(
+                &socket,
+                &search.q,
+                search.tab,
+                search.page,
+                search::start_service,
+            )
+            .and_then(|json| maps::places::parse(&json));
+            maps::page::html(&search, Some(&places), private, last)
         })
         .await;
         match page {
