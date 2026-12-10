@@ -1,0 +1,51 @@
+[
+ {
+  "place_id": 282930184,
+  "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+  "osm_type": "node",
+  "osm_id": 13168815614,
+  "lat": "50.8228744",
+  "lon": "-0.1417373",
+  "category": "amenity",
+  "type": "cafe",
+  "place_rank": 30,
+  "importance": 7.006103608754127e-05,
+  "addresstype": "amenity",
+  "name": "Trading Post Coffee Roasters",
+  "display_name": "Trading Post Coffee Roasters, 36, Ship Street, Round Hill, Brighton, Brighton and Hove, England, BN1 1AB, United Kingdom",
+  "address": {
+   "amenity": "Trading Post Coffee Roasters",
+   "house_number": "36",
+   "road": "Ship Street",
+   "suburb": "Round Hill",
+   "city": "Brighton",
+   "county": "Brighton and Hove",
+   "ISO3166-2-lvl6": "GB-BNH",
+   "state": "England",
+   "ISO3166-2-lvl4": "GB-ENG",
+   "postcode": "BN1 1AB",
+   "country": "United Kingdom",
+   "country_code": "gb"
+  },
+  "extratags": {
+   "phone": "+44 1273 911811",
+   "cuisine": "coffee_shop",
+   "fhrs:id": "1748314",
+   "website": "https://www.tradingpostcoffee.co.uk/pages/trading-post-coffee-roasters-brighton-ship-street",
+   "check_date": "2026-10-30",
+   "diet:vegan": "yes",
+   "opening_hours": "Mo-Su 07:30-19:00 open \"shop\"; Mo-Fr 07:30-15:30 open \"kitchen\"; Sa-Su 07:30-16:00 open \"kitchen\"",
+   "brand:wikidata": "Q125354589",
+   "indoor_seating": "yes",
+   "diet:vegetarian": "yes",
+   "outdoor_seating": "yes",
+   "wikimedia_commons": "Category:Trading Post Coffee Roasters, Ship Street, Brighton"
+  },
+  "boundingbox": [
+   "50.8228244",
+   "50.8229244",
+   "-0.1417873",
+   "-0.1416873"
+  ]
+ }
+]

@@ -87,16 +87,34 @@ fn address(r: &Value) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let street = [part("house_number"), part("road")]
+    join_address(
+        part("house_number"),
+        part("road"),
+        part("locality"),
+        part("postcode"),
+        part("country"),
+    )
+}
+
+/// "<house_number> <road>, <locality>, <postcode>, <country>", leaving out
+/// missing parts and their commas.
+pub(crate) fn join_address(
+    house: Option<&str>,
+    road: Option<&str>,
+    locality: Option<&str>,
+    postcode: Option<&str>,
+    country: Option<&str>,
+) -> String {
+    let street = [house, road]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" ");
     [
         Some(street.as_str()).filter(|s| !s.is_empty()),
-        part("locality"),
-        part("postcode"),
-        part("country"),
+        locality,
+        postcode,
+        country,
     ]
     .into_iter()
     .flatten()

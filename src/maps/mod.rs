@@ -1,8 +1,10 @@
 //! SafNet Maps: the `safnet://maps/` pages and the vendored MapLibre.
 
+pub mod details;
 pub mod glyphs;
 pub mod net;
 pub mod page;
+pub mod place_page;
 pub mod places;
 pub mod tiles;
 
