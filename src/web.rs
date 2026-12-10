@@ -117,8 +117,10 @@ fn serve_maps(
                 finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
                 return;
             }
-            if !is_private(view.as_ref()) {
-                let _ = store.set_pref("maps_view", &at.to_string());
+            if !is_private(view.as_ref())
+                && let Err(e) = store.set_pref("maps_view", &at.to_string())
+            {
+                eprintln!("safnet: maps view: {e}");
             }
             finish_no_content(req);
         }

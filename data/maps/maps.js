@@ -80,6 +80,8 @@
     map.addImage('safnet-dots', g.getImageData(0, 0, c.width, c.height), { pixelRatio: r });
   });
 
+  // This jump fires moveend too: the fitted view is saved and put in the
+  // address on purpose, so a reload shows the same map.
   if (start.fit) {
     const [w, s, e, n] = start.fit;
     map.fitBounds([[w, s], [e, n]], {
@@ -131,6 +133,8 @@
     }
     const at = it.marker.getLngLat();
     if (ease && !map.getBounds().contains(at)) {
+      // Stop first: stopping a move fires moveend, which must not count.
+      map.stop();
       map.once('moveend', () => ripple(at));
       map.easeTo({ center: at });
     } else {
@@ -159,6 +163,7 @@
   window.safnetMaps = {
     show: function (lon, lat, id) {
       const at = [lon, lat];
+      map.stop();
       map.once('moveend', () => {
         if (byId.has(id)) select(id, false);
         else ripple(at);
