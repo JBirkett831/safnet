@@ -441,6 +441,14 @@ mod tests {
     }
 
     #[test]
+    fn maps_error_is_shown() {
+        let err = Err(anyhow::anyhow!("down"));
+        let out = html(&req("a", Tab::Maps, 1), Some(&err), &HashSet::new());
+        assert!(out.contains("SafNet search isn't answering right now."));
+        assert!(!out.contains("Coming soon."));
+    }
+
+    #[test]
     fn title() {
         let out = html(&req("<a>", Tab::Pages, 1), None, &HashSet::new());
         assert!(out.contains("<title>&lt;a&gt; — SafNet search</title>"));

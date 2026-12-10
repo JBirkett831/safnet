@@ -124,16 +124,30 @@ pub fn parse(json: &str) -> Result<Vec<Place>> {
             let id = osm_id(r)?;
             let lat = coord(r, "latitude", 90.0)?;
             let lon = coord(r, "longitude", 180.0)?;
-            seen.insert(id).then(|| Place {
+            let title = r
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let mut name = title.to_string();
+            let mut address = address(r);
+            // The openstreetmap engine sends the whole display name as the
+            // title and no address parts.
+            if address.is_empty()
+                && let Some((first, rest)) = title.split_once(", ")
+            {
+                name = first.trim().to_string();
+                address = rest.trim().to_string();
+            }
+            if name.is_empty() {
+                return None;
+            }
+            seen.insert(id).then_some(Place {
                 id,
-                name: r
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                name,
                 lat,
                 lon,
-                address: address(r),
+                address,
             })
         })
         .collect())
@@ -159,7 +173,7 @@ mod tests {
         let p = &places[0];
         let path = r["url"].as_str().unwrap().rsplit('/').next().unwrap();
         assert_eq!(p.id, OsmId::parse(&format!("N{path}")).unwrap());
-        assert_eq!(p.name, r["title"].as_str().unwrap());
+        assert_eq!(p.name, "Weather");
         assert_eq!(
             p.lat,
             r["latitude"].as_str().unwrap().parse::<f64>().unwrap()
@@ -168,7 +182,10 @@ mod tests {
             p.lon,
             r["longitude"].as_str().unwrap().parse::<f64>().unwrap()
         );
-        assert_eq!(p.address, "");
+        assert_eq!(
+            p.address,
+            "De la Conquista, San Antonio, Asuncion, Asunción, Distrito Capital, Región Oriental, 001008, Paraguay"
+        );
         // Second result: address parts, house_number null.
         assert_eq!(
             places[1].address,
@@ -221,16 +238,27 @@ mod tests {
     #[test]
     fn drops_non_finite_or_out_of_range_coords() {
         let j = r#"{"results":[
-          {"url":"https://openstreetmap.org/node/1","latitude":90,"longitude":-180},
-          {"url":"https://openstreetmap.org/node/2","latitude":90.1,"longitude":0},
-          {"url":"https://openstreetmap.org/node/3","latitude":-90.1,"longitude":0},
-          {"url":"https://openstreetmap.org/node/4","latitude":0,"longitude":180.1},
-          {"url":"https://openstreetmap.org/node/5","latitude":"NaN","longitude":0},
-          {"url":"https://openstreetmap.org/node/6","latitude":"inf","longitude":0},
-          {"url":"https://openstreetmap.org/node/7","latitude":0,"longitude":-181}]}"#;
+          {"url":"https://openstreetmap.org/node/1","title":"t","latitude":90,"longitude":-180},
+          {"url":"https://openstreetmap.org/node/2","title":"t","latitude":90.1,"longitude":0},
+          {"url":"https://openstreetmap.org/node/3","title":"t","latitude":-90.1,"longitude":0},
+          {"url":"https://openstreetmap.org/node/4","title":"t","latitude":0,"longitude":180.1},
+          {"url":"https://openstreetmap.org/node/5","title":"t","latitude":"NaN","longitude":0},
+          {"url":"https://openstreetmap.org/node/6","title":"t","latitude":"inf","longitude":0},
+          {"url":"https://openstreetmap.org/node/7","title":"t","latitude":0,"longitude":-181}]}"#;
         let p = parse(j).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].id.to_string(), "N1");
+    }
+
+    #[test]
+    fn drops_places_without_a_name() {
+        let j = r#"{"results":[
+          {"url":"https://openstreetmap.org/node/1","latitude":1,"longitude":2},
+          {"url":"https://openstreetmap.org/node/2","title":"  ","latitude":1,"longitude":2},
+          {"url":"https://openstreetmap.org/node/3","title":"Named","latitude":1,"longitude":2}]}"#;
+        let p = parse(j).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name, "Named");
     }
 
     #[test]
