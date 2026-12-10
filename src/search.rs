@@ -53,7 +53,8 @@ impl Tab {
             Tab::Pages => Some("general"),
             Tab::Images => Some("images"),
             Tab::Videos => Some("videos"),
-            Tab::Shopping | Tab::Maps => None,
+            Tab::Maps => Some("map"),
+            Tab::Shopping => None,
         }
     }
 }
@@ -92,10 +93,22 @@ pub fn query_starting(
     page: u32,
     start: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Hit>> {
-    match query(socket, q, tab, page) {
+    parse(&query_json_starting(socket, q, tab, page, start)?, tab)
+}
+
+/// Like [`query_starting`], but returns the reply's JSON body unparsed.
+pub fn query_json_starting(
+    socket: &Path,
+    q: &str,
+    tab: Tab,
+    page: u32,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    let ask = || query_json(socket, q, tab, page, Duration::from_secs(10));
+    match ask() {
         Err(e) if is_missing(&e) => {
             start().context("starting the search service")?;
-            query(socket, q, tab, page)
+            ask()
         }
         r => r,
     }
@@ -139,6 +152,10 @@ pub fn query_with_timeout(
     page: u32,
     t: Duration,
 ) -> Result<Vec<Hit>> {
+    parse(&query_json(socket, q, tab, page, t)?, tab)
+}
+
+fn query_json(socket: &Path, q: &str, tab: Tab, page: u32, t: Duration) -> Result<String> {
     if tab.category().is_none() {
         bail!("tab {} has no search backend", tab.param());
     }
@@ -158,7 +175,7 @@ pub fn query_with_timeout(
     if status.split_whitespace().nth(1) != Some("200") {
         bail!("search service replied: {status}");
     }
-    parse(body, tab)
+    Ok(body.to_string())
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -318,6 +335,7 @@ mod tests {
         assert_eq!(Tab::Maps.param(), "maps");
         assert_eq!(Tab::Videos.category(), Some("videos"));
         assert_eq!(Tab::Shopping.category(), None);
+        assert_eq!(Tab::Maps.category(), Some("map"));
     }
 
     #[test]

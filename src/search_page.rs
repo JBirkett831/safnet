@@ -125,7 +125,8 @@ pub fn html(
         ));
     }
     let body = match hits {
-        _ if matches!(req.tab, Tab::Shopping | Tab::Maps) => {
+        _ if req.tab == Tab::Shopping => "<p class=\"note\">Coming soon.</p>\n".to_string(),
+        _ if req.tab == Tab::Maps && !matches!(hits, Some(Err(_))) => {
             "<p class=\"note\">Coming soon.</p>\n".to_string()
         }
         None => String::new(),

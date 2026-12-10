@@ -2,6 +2,7 @@
 
 pub mod glyphs;
 pub mod net;
+pub mod places;
 pub mod tiles;
 
 use percent_encoding::percent_decode_str;

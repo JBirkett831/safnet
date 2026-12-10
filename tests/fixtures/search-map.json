@@ -1,0 +1,292 @@
+{
+ "query": "weather",
+ "results": [
+  {
+   "template": "map.html",
+   "title": "Weather, De la Conquista, San Antonio, Asuncion, Asunción, Distrito Capital, Región Oriental, 001008, Paraguay",
+   "address": {},
+   "address_label": "address",
+   "url": "https://openstreetmap.org/node/4449193937",
+   "geojson": {
+    "type": "Point",
+    "coordinates": [
+     -57.6554369,
+     -25.2863594
+    ]
+   },
+   "thumbnail": null,
+   "links": [],
+   "data": [],
+   "content": "",
+   "longitude": "-57.6554369",
+   "latitude": "-25.2863594",
+   "boundingbox": [
+    "-25.2864094",
+    "-25.2863094",
+    "-57.6554869",
+    "-57.6553869"
+   ],
+   "engine": "openstreetmap",
+   "parsed_url": [
+    "https",
+    "openstreetmap.org",
+    "/node/4449193937",
+    "",
+    "",
+    ""
+   ],
+   "img_src": "",
+   "priority": "",
+   "engines": [
+    "openstreetmap"
+   ],
+   "positions": [
+    1
+   ],
+   "score": 1.0,
+   "category": "map",
+   "publishedDate": null,
+   "iframe_src": null
+  },
+  {
+   "template": "map.html",
+   "title": "weather",
+   "address": {
+    "name": "weather",
+    "house_number": null,
+    "road": "Chemin des Moutardières",
+    "locality": "Saint-Jean-de-Monts",
+    "postcode": "85160",
+    "country": "France",
+    "country_code": "fr"
+   },
+   "address_label": "address",
+   "url": "https://openstreetmap.org/node/1277151631",
+   "geojson": {
+    "type": "Point",
+    "coordinates": [
+     -2.0333262,
+     46.8206079
+    ]
+   },
+   "thumbnail": null,
+   "links": [],
+   "data": [],
+   "content": "",
+   "longitude": "-2.0333262",
+   "latitude": "46.8206079",
+   "boundingbox": [
+    "46.8205579",
+    "46.8206579",
+    "-2.0333762",
+    "-2.0332762"
+   ],
+   "engine": "openstreetmap",
+   "parsed_url": [
+    "https",
+    "openstreetmap.org",
+    "/node/1277151631",
+    "",
+    "",
+    ""
+   ],
+   "img_src": "",
+   "priority": "",
+   "engines": [
+    "openstreetmap"
+   ],
+   "positions": [
+    2
+   ],
+   "score": 0.5,
+   "category": "map",
+   "publishedDate": null,
+   "iframe_src": null
+  },
+  {
+   "template": "map.html",
+   "title": "Weather",
+   "address": {
+    "name": "Weather",
+    "house_number": null,
+    "road": "Courtenay Street",
+    "locality": "North Richland Hills",
+    "postcode": "76054",
+    "country": "United States",
+    "country_code": "us"
+   },
+   "address_label": "address",
+   "url": "https://openstreetmap.org/node/13337666063",
+   "geojson": {
+    "type": "Point",
+    "coordinates": [
+     -97.1926318,
+     32.8541871
+    ]
+   },
+   "thumbnail": null,
+   "links": [],
+   "data": [],
+   "content": "",
+   "longitude": "-97.1926318",
+   "latitude": "32.8541871",
+   "boundingbox": [
+    "32.8541371",
+    "32.8542371",
+    "-97.1926818",
+    "-97.1925818"
+   ],
+   "engine": "openstreetmap",
+   "parsed_url": [
+    "https",
+    "openstreetmap.org",
+    "/node/13337666063",
+    "",
+    "",
+    ""
+   ],
+   "img_src": "",
+   "priority": "",
+   "engines": [
+    "openstreetmap"
+   ],
+   "positions": [
+    3
+   ],
+   "score": 0.3333333333333333,
+   "category": "map",
+   "publishedDate": null,
+   "iframe_src": null
+  },
+  {
+   "template": "map.html",
+   "title": "Weather Creek",
+   "content": "",
+   "longitude": -88.3340004,
+   "latitude": 38.7860024,
+   "boundingbox": [
+    38.6420056,
+    38.8833452,
+    -88.3428779,
+    -88.2898633
+   ],
+   "geojson": {
+    "type": "Point",
+    "coordinates": [
+     -88.3340004,
+     38.7860024
+    ]
+   },
+   "address": null,
+   "osm": {
+    "type": "relation",
+    "id": 19555003
+   },
+   "url": "https://openstreetmap.org/relation/19555003",
+   "engine": "photon",
+   "parsed_url": [
+    "https",
+    "openstreetmap.org",
+    "/relation/19555003",
+    "",
+    "",
+    ""
+   ],
+   "img_src": "",
+   "thumbnail": "",
+   "priority": "",
+   "engines": [
+    "photon"
+   ],
+   "positions": [
+    1
+   ],
+   "score": 1.0,
+   "category": "map",
+   "publishedDate": null,
+   "iframe_src": null
+  },
+  {
+   "template": "map.html",
+   "title": "Weather Machine",
+   "content": "",
+   "longitude": -122.6793275,
+   "latitude": 45.5190133,
+   "boundingbox": [
+    45.5190133,
+    45.5190133,
+    -122.6793275,
+    -122.6793275
+   ],
+   "geojson": {
+    "type": "Point",
+    "coordinates": [
+     -122.6793275,
+     45.5190133
+    ]
+   },
+   "address": {
+    "name": "Weather Machine",
+    "house_number": null,
+    "road": "Southwest Morrison Street",
+    "locality": "Portland",
+    "postcode": "97204",
+    "country": "United States"
+   },
+   "osm": {
+    "type": "node",
+    "id": 4386457062
+   },
+   "url": "https://openstreetmap.org/node/4386457062",
+   "engine": "photon",
+   "parsed_url": [
+    "https",
+    "openstreetmap.org",
+    "/node/4386457062",
+    "",
+    "",
+    ""
+   ],
+   "img_src": "",
+   "thumbnail": "",
+   "priority": "",
+   "engines": [
+    "openstreetmap",
+    "photon"
+   ],
+   "positions": [
+    9,
+    7
+   ],
+   "score": 0.5079365079365079,
+   "category": "map",
+   "publishedDate": null,
+   "iframe_src": null,
+   "address_label": "address",
+   "links": [
+    {
+     "label": "Wikipedia",
+     "url": "https://en.wikipedia.org/wiki/Weather Machine",
+     "url_label": "Weather Machine (en)"
+    },
+    {
+     "label": "Wikidata",
+     "url": "https://wikidata.org/wiki/Q15564291",
+     "url_label": "Weather Machine"
+    }
+   ],
+   "data": [
+    {
+     "label": "disabled accessibility",
+     "key": "wheelchair",
+     "value": "yes"
+    }
+   ]
+  }
+ ],
+ "answers": [],
+ "corrections": [],
+ "infoboxes": [],
+ "suggestions": [],
+ "unresponsive_engines": []
+}

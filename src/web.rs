@@ -189,7 +189,7 @@ fn finish_error(req: &URISchemeRequest, code: gio::IOErrorEnum, message: &str) {
 }
 
 /// The results page; the service is asked on a worker thread (no network
-/// work for Shopping, Maps or an empty query).
+/// work for Shopping or an empty query).
 fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<String>) {
     if search.tab.category().is_none() || search.q.trim().is_empty() {
         finish_html(req, search_page::html(&search, None, &blocked));
@@ -199,13 +199,26 @@ fn serve_search(req: &URISchemeRequest, search: SearchReq, blocked: HashSet<Stri
     let req = req.clone();
     glib::spawn_future_local(async move {
         let page = gio::spawn_blocking(move || {
-            let hits = search::query_starting(
-                &socket,
-                &search.q,
-                search.tab,
-                search.page,
-                search::start_service,
-            );
+            let hits = if search.tab == search::Tab::Maps {
+                // Task 6 renders the places; until then only errors show.
+                search::query_json_starting(
+                    &socket,
+                    &search.q,
+                    search.tab,
+                    search.page,
+                    search::start_service,
+                )
+                .and_then(|json| maps::places::parse(&json))
+                .map(|_| Vec::new())
+            } else {
+                search::query_starting(
+                    &socket,
+                    &search.q,
+                    search.tab,
+                    search.page,
+                    search::start_service,
+                )
+            };
             search_page::html(&search, Some(&hits), &blocked)
         })
         .await;
