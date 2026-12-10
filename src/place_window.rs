@@ -74,6 +74,14 @@ impl Places {
         self.details.insert(key, d);
     }
 
+    /// Keeps `d` only while the place is still known: a lookup that ends
+    /// after `forget_private` must not bring a private entry back.
+    pub fn cache_details(&mut self, key: PlaceKey, d: Details) {
+        if self.seeds.contains_key(&key) {
+            self.set_details(key, d);
+        }
+    }
+
     /// The last private window closed: nothing private is kept.
     pub fn forget_private(&mut self) {
         self.open.retain(|k, _| !k.0);
@@ -270,6 +278,20 @@ mod tests {
         p.set_seed(false, place(n, "A"));
         p.set_details(k, Details::default());
         assert_eq!(p.seed(&k).unwrap().name, "A");
+        assert!(p.details(&k).is_some());
+    }
+
+    #[test]
+    fn late_details_do_not_bring_back_private_entries() {
+        let mut p = Places::default();
+        let n = id("N9");
+        let k = place_key(true, &n);
+        p.set_seed(true, place(n, "Secret"));
+        p.forget_private();
+        p.cache_details(k, Details::default());
+        assert!(p.details(&k).is_none());
+        p.set_seed(true, place(n, "Secret"));
+        p.cache_details(k, Details::default());
         assert!(p.details(&k).is_some());
     }
 

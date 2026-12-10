@@ -63,9 +63,6 @@ pub enum RegionReq {
     Remove(String),
 }
 
-/// Region names are cut to this many characters.
-const MAX_NAME: usize = 80;
-
 /// Whether a view may save or list regions: private ones never.
 pub fn region_allowed(private: bool) -> bool {
     !private
@@ -112,7 +109,12 @@ fn region_req(path: &str) -> Option<RegionReq> {
         let q = query(q, &["bbox", "name"])?;
         return Some(RegionReq::Save {
             bbox: bbox(q.get("bbox")?)?,
-            name: q.get("name")?.trim().chars().take(MAX_NAME).collect(),
+            name: q
+                .get("name")?
+                .trim()
+                .chars()
+                .take(regions::MAX_NAME)
+                .collect(),
         });
     }
     if let Some(q) = path.strip_prefix("remove?") {
@@ -362,19 +364,18 @@ pub fn asset(name: &str) -> Option<(&'static [u8], &'static str)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
     Select,
-    Act,
     View,
     Region,
 }
 
 /// Whether the view showing `view_uri` may use `e`: only our own Maps results
-/// page may select, view or save regions; only a place page may act.
+/// page may select, view or save regions (a place page's buttons never reach
+/// the scheme handler).
 pub fn endpoint_allowed(view_uri: Option<&str>, e: Endpoint) -> bool {
     let Some(uri) = view_uri else {
         return false;
     };
     match e {
-        Endpoint::Act => uri.starts_with("safnet://place?"),
         Endpoint::Select | Endpoint::View | Endpoint::Region => {
             crate::search_page::parse_uri(uri).is_some_and(|r| r.tab == crate::search::Tab::Maps)
         }
@@ -519,7 +520,7 @@ mod tests {
     #[test]
     fn endpoint_allowed_only_from_our_pages() {
         use Endpoint::*;
-        let all = [Select, Act, View, Region];
+        let all = [Select, View, Region];
         for e in all {
             assert!(!endpoint_allowed(None, e));
             assert!(!endpoint_allowed(Some("https://a.com"), e));
@@ -529,10 +530,9 @@ mod tests {
         for e in [Select, View, Region] {
             assert!(endpoint_allowed(maps, e));
         }
-        assert!(!endpoint_allowed(maps, Act));
         let place = Some("safnet://place?id=N1");
         for e in all {
-            assert_eq!(endpoint_allowed(place, e), e == Act);
+            assert!(!endpoint_allowed(place, e));
         }
     }
 

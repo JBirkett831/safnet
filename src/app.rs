@@ -603,7 +603,15 @@ impl App {
             }
             ActKind::Show => match self.web_target(p.opener, private) {
                 Some(w) => {
-                    if let Some((tab, view)) = w.maps_tab() {
+                    // The tab's url says Maps; the view must really show it
+                    // (a page it navigated to meanwhile gets no script).
+                    let shown = |v: &webkit6::WebView| {
+                        v.uri().is_some_and(|u| {
+                            crate::search_page::parse_uri(&u)
+                                .is_some_and(|r| r.tab == crate::search::Tab::Maps)
+                        })
+                    };
+                    if let Some((tab, view)) = w.maps_tab().filter(|(_, v)| shown(v)) {
                         w.switch_tab(tab);
                         let js = format!(
                             "window.safnetMaps && safnetMaps.show({},{},'{}')",

@@ -320,7 +320,7 @@ fn serve_place(
         .await;
         let found = match got {
             Ok(Ok(d)) => {
-                places.borrow_mut().set_details(key, d.clone());
+                places.borrow_mut().cache_details(key, d.clone());
                 Some(d)
             }
             Ok(Err(e)) => {
