@@ -95,7 +95,12 @@ pub fn register_pages(store: Rc<Store>, places: Rc<RefCell<Places>>, app: Weak<A
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
         if let Some(page) = maps::parse(&uri) {
             match page {
-                MapsReq::Select(_) | MapsReq::Act { .. } => serve_maps_action(req, page, &app),
+                MapsReq::Select(sel) => serve_select(req, sel, &app),
+                // A place page's buttons never load: the place view's
+                // decide-policy takes them (see `place_navigation`).
+                MapsReq::Act { .. } => {
+                    finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page")
+                }
                 MapsReq::Place(id) => serve_place(req, id, &places, &spacer),
                 page => serve_maps(req, page, &tiles, &store),
             }
@@ -185,43 +190,24 @@ fn serve_maps(
     }
 }
 
-/// A Maps page's selection or a place page's button: checked, answered with
-/// 204 (a place page stays put), then done by the app on the main loop.
-fn serve_maps_action(req: &URISchemeRequest, page: MapsReq, app: &Weak<App>) {
-    let Some(view) = req.web_view() else {
+/// A Maps page's selection: checked, answered with 204, then done by the
+/// app on the main loop.
+fn serve_select(req: &URISchemeRequest, sel: maps::Selection, app: &Weak<App>) {
+    let view = req.web_view();
+    let shows = view.as_ref().and_then(|v| v.uri()).map(|u| u.to_string());
+    let Some(view) =
+        view.filter(|_| maps::endpoint_allowed(shows.as_deref(), maps::Endpoint::Select))
+    else {
         finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
         return;
     };
-    let (endpoint, shows) = match page {
-        MapsReq::Select(_) => (maps::Endpoint::Select, view.uri().map(|u| u.to_string())),
-        // A link being followed: the view's address is already the link's,
-        // so ask what the view last committed.
-        _ => (maps::Endpoint::Act, committed_uri(&view)),
-    };
-    if !maps::endpoint_allowed(shows.as_deref(), endpoint) {
-        finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
-        return;
-    }
     finish_no_content(req);
     let app = app.clone();
     glib::idle_add_local_once(move || {
-        let Some(app) = app.upgrade() else { return };
-        match page {
-            MapsReq::Select(sel) => {
-                app.select_place(&view, sel);
-            }
-            MapsReq::Act { what, id } => app.place_act(&view, what, id),
-            _ => {}
+        if let Some(app) = app.upgrade() {
+            app.select_place(&view, sel);
         }
     });
-}
-
-/// The address of the page `view` shows (its current history item).
-fn committed_uri(view: &WebView) -> Option<String> {
-    view.back_forward_list()?
-        .current_item()?
-        .uri()
-        .map(|u| u.to_string())
 }
 
 /// How long and how much a place lookup may take.
@@ -236,9 +222,11 @@ fn serve_place(
     places: &Rc<RefCell<Places>>,
     spacer: &Arc<Spacer>,
 ) {
+    // Private and normal windows know their places apart.
+    let key = maps::place_key(is_private(req.web_view().as_ref()), &id);
     let (seed, cached) = {
         let p = places.borrow();
-        (p.seed(&id), p.details(&id))
+        (p.seed(&key), p.details(&key))
     };
     let Some(seed) = seed else {
         finish_error(req, gio::IOErrorEnum::NotFound, "No such place");
@@ -258,7 +246,7 @@ fn serve_place(
         .await;
         let found = match got {
             Ok(Ok(d)) => {
-                places.borrow_mut().set_details(id, d.clone());
+                places.borrow_mut().set_details(key, d.clone());
                 Some(d)
             }
             Ok(Err(e)) => {
@@ -688,9 +676,38 @@ pub fn new_view(
     view
 }
 
+/// What a place view does with a navigation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaceNav {
+    /// Its own page loads.
+    Load,
+    /// A button: the action is done in Rust and the page stays.
+    Act(maps::ActKind, OsmId),
+    Refuse,
+}
+
+/// A place view's navigation to `uri`: its own page loads; a button press
+/// (the person's click, never a new window) is an action; nothing else goes.
+pub fn place_navigation(uri: &str, new_window: bool, gesture: bool) -> PlaceNav {
+    if new_window || !place_navigation_allowed(uri) {
+        return PlaceNav::Refuse;
+    }
+    if uri.starts_with("safnet://place?") {
+        return PlaceNav::Load;
+    }
+    match maps::parse(uri) {
+        Some(MapsReq::Act { what, id }) if gesture => PlaceNav::Act(what, id),
+        _ => PlaceNav::Refuse,
+    }
+}
+
 /// A place drop's view: in the opener's session, no scripts, and it goes
-/// nowhere but its own page and that page's buttons.
-pub fn place_view(sessions: &Sessions, private: bool) -> WebView {
+/// nowhere but its own page; its buttons call `on_act` and never load.
+pub fn place_view(
+    sessions: &Sessions,
+    private: bool,
+    on_act: impl Fn(&WebView, maps::ActKind, OsmId) + 'static,
+) -> WebView {
     let s = Settings::new();
     s.set_enable_javascript(false);
     s.set_enable_developer_extras(false);
@@ -700,23 +717,35 @@ pub fn place_view(sessions: &Sessions, private: bool) -> WebView {
         .build();
     let paper = 250.0 / 255.0;
     view.set_background_color(&gdk::RGBA::new(paper, paper, 248.0 / 255.0, 1.0));
-    view.connect_decide_policy(|_, decision, kind| {
+    view.connect_decide_policy(move |view, decision, kind| {
         let new_window = kind == PolicyDecisionType::NewWindowAction;
         if !new_window && kind != PolicyDecisionType::NavigationAction {
             return false;
         }
-        let uri = decision
+        let Some(action) = decision
             .downcast_ref::<NavigationPolicyDecision>()
             .and_then(|d| d.navigation_action())
-            .and_then(|a| a.request())
+        else {
+            decision.ignore();
+            return true;
+        };
+        let uri = action
+            .request()
             .and_then(|r| r.uri())
             .map(|u| u.to_string())
             .unwrap_or_default();
-        if new_window || !place_navigation_allowed(&uri) {
-            decision.ignore();
-            return true;
+        match place_navigation(&uri, new_window, action.is_user_gesture()) {
+            PlaceNav::Load => false,
+            PlaceNav::Act(what, id) => {
+                decision.ignore();
+                on_act(view, what, id);
+                true
+            }
+            PlaceNav::Refuse => {
+                decision.ignore();
+                true
+            }
         }
-        false
     });
     view
 }
@@ -890,6 +919,42 @@ pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_buttons_act_without_loading() {
+        let n1 = OsmId::parse("N1").unwrap();
+        let act = "safnet://maps/act?do=copy&id=N1";
+        assert_eq!(
+            place_navigation(act, false, true),
+            PlaceNav::Act(maps::ActKind::Copy, n1)
+        );
+        // Not the person's press, a new window, or a bad button: nothing.
+        assert_eq!(place_navigation(act, false, false), PlaceNav::Refuse);
+        assert_eq!(place_navigation(act, true, true), PlaceNav::Refuse);
+        assert_eq!(
+            place_navigation("safnet://maps/act?do=rm&id=N1", false, true),
+            PlaceNav::Refuse
+        );
+        assert_eq!(
+            place_navigation("safnet://place?id=N1", false, false),
+            PlaceNav::Load
+        );
+        assert_eq!(
+            place_navigation("safnet://place?id=N1", true, true),
+            PlaceNav::Refuse
+        );
+        for uri in [
+            "https://a.com",
+            "safnet://newtab",
+            "safnet://maps/select?id=N1",
+        ] {
+            assert_eq!(
+                place_navigation(uri, false, true),
+                PlaceNav::Refuse,
+                "{uri}"
+            );
+        }
+    }
 
     #[test]
     fn place_navigation_allowed_only_to_place_pages() {

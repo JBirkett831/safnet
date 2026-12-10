@@ -16,7 +16,7 @@ use crate::chrome::Chrome;
 use crate::downloads::Downloads;
 use crate::maps::places::OsmId;
 use crate::maps::{ActKind, MapView, PlaceKey, Selection, place_key};
-use crate::place_window::{Opened, PlaceWindow, Places, closes_places, pick_web_target};
+use crate::place_window::{Opened, PlaceWindow, Places, closes_place, pick_web_target};
 use crate::privacy::{ThirdParty, cookie_policy, to_forget};
 use crate::store::Store;
 use crate::web::{self, BLOCKS_ID, FILTER_ID, Sessions};
@@ -431,11 +431,20 @@ impl App {
         };
         let Some(was_private) = closed else { return };
         self.recent.borrow_mut().retain(|&n| n != number);
-        if closes_places(self.windows.borrow().len()) {
-            let places: Vec<_> = self.place_windows.borrow().clone();
-            for p in places {
-                p.window.close();
-            }
+        let (private_left, normal_left) = {
+            let windows = self.windows.borrow();
+            let private = windows.iter().filter(|w| w.private).count();
+            (private, windows.len() - private)
+        };
+        let closing: Vec<_> = self
+            .place_windows
+            .borrow()
+            .iter()
+            .filter(|p| closes_place(p.key.0, normal_left, private_left))
+            .cloned()
+            .collect();
+        for p in closing {
+            p.window.close();
         }
         let left = |private: bool| self.windows.borrow().iter().any(|w| w.private == private);
         if was_private {
@@ -479,7 +488,7 @@ impl App {
     ) -> Option<usize> {
         let opener = self.browser_window(|w| w.holds_view(from_view))?;
         let key = place_key(opener.private, &sel.place.id);
-        self.places.borrow_mut().set_seed(sel.place);
+        self.places.borrow_mut().set_seed(opener.private, sel.place);
         let number = self.next_number.get();
         let opened = self.places.borrow_mut().open_or_existing(key, number);
         if debugging() {
@@ -488,19 +497,20 @@ impl App {
                 key.1, opener.number
             );
         }
-        match opened {
-            Opened::Existing(n) => {
-                if let Some(p) = self.place_window(|p| p.number == n) {
-                    p.window.present();
-                }
-            }
-            Opened::New => {
-                self.next_number.set(number + 1);
-                let p = PlaceWindow::new(self, number, key, opener.number);
-                self.place_windows.borrow_mut().push(p.clone());
+        if let Opened::Existing(n) = opened {
+            if let Some(p) = self.place_window(|p| p.number == n) {
                 p.window.present();
+                return Some(opener.number);
             }
+            // The registry outlived its window: a fresh drop.
+            let mut places = self.places.borrow_mut();
+            places.close(&key);
+            places.open_or_existing(key, number);
         }
+        self.next_number.set(number + 1);
+        let p = PlaceWindow::new(self, number, key, opener.number);
+        self.place_windows.borrow_mut().push(p.clone());
+        p.window.present();
         Some(opener.number)
     }
 
@@ -545,7 +555,7 @@ impl App {
         let private = p.key.0;
         let (seed, details) = {
             let places = self.places.borrow();
-            (places.seed(&id), places.details(&id))
+            (places.seed(&p.key), places.details(&p.key))
         };
         let Some(seed) = seed else { return };
         match what {
@@ -605,6 +615,7 @@ impl App {
             );
         }
         self.downloads.forget(|d| d.private);
+        self.places.borrow_mut().forget_private();
     }
 
     fn set_pref(&self, key: &str, value: &str) {

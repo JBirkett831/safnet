@@ -12,7 +12,7 @@ use webkit6::prelude::*;
 
 use crate::app::App;
 use crate::maps::details::Details;
-use crate::maps::places::{OsmId, Place};
+use crate::maps::places::Place;
 use crate::maps::{PlaceKey, place_uri};
 use crate::outline::{Outline, inscribed_square_half};
 use crate::web;
@@ -32,12 +32,13 @@ pub enum Opened {
 }
 
 /// The open place drops (by key, with their window numbers) and what is
-/// known about each place. Main thread only.
+/// known about each place, kept apart for private and normal windows.
+/// Main thread only.
 #[derive(Default)]
 pub struct Places {
     open: HashMap<PlaceKey, usize>,
-    seeds: HashMap<OsmId, Place>,
-    details: HashMap<OsmId, Details>,
+    seeds: HashMap<PlaceKey, Place>,
+    details: HashMap<PlaceKey, Details>,
 }
 
 impl Places {
@@ -56,20 +57,28 @@ impl Places {
         self.open.remove(key);
     }
 
-    pub fn seed(&self, id: &OsmId) -> Option<Place> {
-        self.seeds.get(id).cloned()
+    pub fn seed(&self, key: &PlaceKey) -> Option<Place> {
+        self.seeds.get(key).cloned()
     }
 
-    pub fn set_seed(&mut self, p: Place) {
-        self.seeds.insert(p.id, p);
+    /// `p` as selected in a private (or normal) window.
+    pub fn set_seed(&mut self, private: bool, p: Place) {
+        self.seeds.insert((private, p.id), p);
     }
 
-    pub fn details(&self, id: &OsmId) -> Option<Details> {
-        self.details.get(id).cloned()
+    pub fn details(&self, key: &PlaceKey) -> Option<Details> {
+        self.details.get(key).cloned()
     }
 
-    pub fn set_details(&mut self, id: OsmId, d: Details) {
-        self.details.insert(id, d);
+    pub fn set_details(&mut self, key: PlaceKey, d: Details) {
+        self.details.insert(key, d);
+    }
+
+    /// The last private window closed: nothing private is kept.
+    pub fn forget_private(&mut self) {
+        self.open.retain(|k, _| !k.0);
+        self.seeds.retain(|k, _| !k.0);
+        self.details.retain(|k, _| !k.0);
     }
 }
 
@@ -89,20 +98,31 @@ impl PlaceWindow {
         let title = app
             .places
             .borrow()
-            .seed(&key.1)
+            .seed(&key)
             .map_or_else(|| key.1.to_string(), |p| p.name);
-        let view = web::place_view(&app.sessions, key.0);
+        let me = Rc::downgrade(app);
+        let view = web::place_view(&app.sessions, key.0, move |view, what, id| {
+            // After WebKit's decision, on the main loop.
+            let (me, view) = (me.clone(), view.clone());
+            glib::idle_add_local_once(move || {
+                if let Some(app) = me.upgrade() {
+                    app.place_act(&view, what, id);
+                }
+            });
+        });
         view.set_halign(gtk::Align::Center);
         view.set_valign(gtk::Align::Center);
-        // An overlay child never sets the window's size, so the drop can shrink.
+        // A fixed size (min = max) asks meniscus for a small drop; the page
+        // is an overlay child, so following the outline never changes it.
+        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        base.set_size_request(SIZE, SIZE);
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        overlay.set_child(Some(&base));
         overlay.add_overlay(&view);
         let window = gtk::Window::builder()
             .application(&app.gtk)
             .title(title)
-            .default_width(SIZE)
-            .default_height(SIZE)
+            .resizable(false)
             // meniscus draws the drop.
             .decorated(false)
             .child(&overlay)
@@ -199,10 +219,18 @@ pub fn closes_places(browser_windows_left: usize) -> bool {
     browser_windows_left == 0
 }
 
+/// Whether a (private or normal) place drop goes, with this many normal and
+/// private browser windows left: all go with the last window, private ones
+/// with the last private window.
+pub fn closes_place(private: bool, normal_left: usize, private_left: usize) -> bool {
+    closes_places(normal_left + private_left) || (private && private_left == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::maps::place_key;
+    use crate::maps::places::OsmId;
 
     fn id(s: &str) -> OsmId {
         OsmId::parse(s).unwrap()
@@ -223,21 +251,46 @@ mod tests {
         assert_eq!(p.open_or_existing(k, 6), Opened::New);
     }
 
+    fn place(n: OsmId, name: &str) -> Place {
+        Place {
+            id: n,
+            name: name.into(),
+            lat: 1.0,
+            lon: 2.0,
+            address: String::new(),
+        }
+    }
+
     #[test]
     fn caches_seed_and_details() {
         let mut p = Places::default();
         let n = id("W2");
-        assert!(p.seed(&n).is_none() && p.details(&n).is_none());
-        p.set_seed(Place {
-            id: n,
-            name: "A".into(),
-            lat: 1.0,
-            lon: 2.0,
-            address: String::new(),
-        });
-        p.set_details(n, Details::default());
-        assert_eq!(p.seed(&n).unwrap().name, "A");
-        assert!(p.details(&n).is_some());
+        let k = place_key(false, &n);
+        assert!(p.seed(&k).is_none() && p.details(&k).is_none());
+        p.set_seed(false, place(n, "A"));
+        p.set_details(k, Details::default());
+        assert_eq!(p.seed(&k).unwrap().name, "A");
+        assert!(p.details(&k).is_some());
+    }
+
+    #[test]
+    fn private_places_kept_apart_and_forgotten() {
+        let mut p = Places::default();
+        let n = id("N9");
+        let (normal, private) = (place_key(false, &n), place_key(true, &n));
+        p.set_seed(true, place(n, "Secret"));
+        p.set_details(private, Details::default());
+        // A private selection or lookup never serves the normal page.
+        assert!(p.seed(&normal).is_none() && p.details(&normal).is_none());
+        p.set_seed(false, place(n, "Open"));
+        assert_eq!(p.seed(&private).unwrap().name, "Secret");
+        assert_eq!(p.open_or_existing(private, 1), Opened::New);
+        assert_eq!(p.open_or_existing(normal, 2), Opened::New);
+        p.forget_private();
+        assert!(p.seed(&private).is_none() && p.details(&private).is_none());
+        assert_eq!(p.open_or_existing(private, 3), Opened::New);
+        assert_eq!(p.seed(&normal).unwrap().name, "Open");
+        assert_eq!(p.open_or_existing(normal, 4), Opened::Existing(2));
     }
 
     #[test]
@@ -258,5 +311,18 @@ mod tests {
     fn place_windows_close_with_last_browser_window() {
         assert!(closes_places(0));
         assert!(!closes_places(1));
+    }
+
+    #[test]
+    fn private_place_windows_close_with_last_private_window() {
+        // The last private window closed, normal ones left.
+        assert!(closes_place(true, 1, 0));
+        assert!(!closes_place(false, 1, 0));
+        // Private windows still open.
+        assert!(!closes_place(true, 1, 1));
+        assert!(!closes_place(true, 0, 1));
+        // No windows at all: every drop goes.
+        assert!(closes_place(false, 0, 0));
+        assert!(closes_place(true, 0, 0));
     }
 }
