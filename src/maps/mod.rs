@@ -6,6 +6,7 @@ pub mod net;
 pub mod page;
 pub mod place_page;
 pub mod places;
+pub mod regions;
 pub mod tiles;
 
 use percent_encoding::percent_decode_str;

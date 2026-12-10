@@ -2,10 +2,11 @@
 //! only ever sees `safnet://maps/…` addresses.
 
 use super::TileReq;
+use super::regions::{Net, Regions};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const TILEJSON_URL: &str = "https://tiles.openfreemap.org/planet";
@@ -52,21 +53,119 @@ pub fn rewrite_tilejson(json: &str) -> anyhow::Result<(String, String)> {
     Ok((doc.to_string(), upstream))
 }
 
-/// Where tiles come from: the TileJSON is kept for an hour in memory, and the
+/// A fallback TileJSON (saved copy) is only trusted this long, so the
+/// network is retried soon.
+const FALLBACK_AGE: Duration = Duration::from_secs(60);
+
+/// Write `bytes` to `path` so a reader never sees half a file.
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+struct Current {
+    until: Instant,
+    page: String,
+    up: String,
+    raw: String,
+}
+
+/// The network side: the TileJSON is kept for an hour in memory, and the
 /// last good copy on disk for when OpenFreeMap can't be reached.
-pub struct Source {
+struct Inner {
     saved: PathBuf,
     fetch: Fetch,
-    cache: Mutex<Option<(Instant, String, String)>>,
+    cache: Mutex<Option<Current>>,
+}
+
+impl Inner {
+    /// (page copy, upstream template, raw). `fallback` supplies another saved
+    /// copy when this one is missing. The lock is never held over the network.
+    fn current(
+        &self,
+        fallback: impl FnOnce() -> Option<String>,
+    ) -> anyhow::Result<(String, String, String)> {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = cache.as_ref()
+                && Instant::now() < c.until
+            {
+                return Ok((c.page.clone(), c.up.clone(), c.raw.clone()));
+            }
+        }
+        let fresh = (self.fetch)(TILEJSON_URL)
+            .and_then(|b| String::from_utf8(b).context("TileJSON isn't text"))
+            .and_then(|raw| rewrite_tilejson(&raw).map(|r| (raw, r)));
+        let (raw, (page, up), age) = match fresh {
+            Ok((raw, rewritten)) => {
+                let _ = write_atomic(&self.saved, raw.as_bytes());
+                (raw, rewritten, TILEJSON_AGE)
+            }
+            Err(e) => {
+                let raw = std::fs::read_to_string(&self.saved)
+                    .ok()
+                    .or_else(fallback)
+                    .ok_or(e)
+                    .context("no TileJSON, and no saved copy")?;
+                let r = rewrite_tilejson(&raw)?;
+                (raw, r, FALLBACK_AGE)
+            }
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(Current {
+            until: Instant::now() + age,
+            page: page.clone(),
+            up: up.clone(),
+            raw: raw.clone(),
+        });
+        Ok((page, up, raw))
+    }
+
+    fn network_tile(&self, t: TileReq) -> anyhow::Result<Vec<u8>> {
+        let (_, up, _) = self.current(|| None)?;
+        let url = up
+            .replace("{z}", &t.z.to_string())
+            .replace("{x}", &t.x.to_string())
+            .replace("{y}", &t.y.to_string());
+        (self.fetch)(&url)
+    }
+}
+
+impl Net for Inner {
+    fn tilejson_raw(&self) -> anyhow::Result<String> {
+        self.current(|| None).map(|(_, _, raw)| raw)
+    }
+    fn tile(&self, t: TileReq) -> anyhow::Result<Vec<u8>> {
+        self.network_tile(t)
+    }
+}
+
+/// Where tiles come from: saved regions first, then OpenFreeMap.
+pub struct Source {
+    inner: Arc<Inner>,
+    regions: Arc<Regions>,
 }
 
 impl Source {
     pub fn new(data_dir: PathBuf, fetch: Fetch) -> Source {
-        Source {
+        let inner = Arc::new(Inner {
             saved: data_dir.join("maps").join("tilejson.json"),
             fetch,
             cache: Mutex::new(None),
-        }
+        });
+        let regions = Arc::new(Regions::new(
+            data_dir.join("maps").join("regions"),
+            inner.clone(),
+        ));
+        Source { inner, regions }
     }
 
     /// The production source: `net::get`.
@@ -77,48 +176,24 @@ impl Source {
         )
     }
 
-    /// (page copy, upstream template).
-    fn current(&self) -> anyhow::Result<(String, String)> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, page, up)) = cache.as_ref()
-            && at.elapsed() < TILEJSON_AGE
-        {
-            return Ok((page.clone(), up.clone()));
-        }
-        let fresh = (self.fetch)(TILEJSON_URL)
-            .and_then(|b| String::from_utf8(b).context("TileJSON isn't text"))
-            .and_then(|raw| rewrite_tilejson(&raw).map(|r| (raw, r)));
-        let (page, up) = match fresh {
-            Ok((raw, rewritten)) => {
-                if let Some(dir) = self.saved.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(&self.saved, raw);
-                rewritten
-            }
-            Err(e) => {
-                let raw = std::fs::read_to_string(&self.saved)
-                    .map_err(|_| e)
-                    .context("no TileJSON, and no saved copy")?;
-                rewrite_tilejson(&raw)?
-            }
-        };
-        *cache = Some((Instant::now(), page.clone(), up.clone()));
-        Ok((page, up))
+    /// The saved regions (Task 12's endpoints call `start`/`list`/`remove`).
+    pub fn regions(&self) -> &Arc<Regions> {
+        &self.regions
     }
 
     pub fn tilejson(&self) -> anyhow::Result<String> {
-        self.current().map(|(page, _)| page)
+        self.inner
+            .current(|| self.regions.tilejson_copy())
+            .map(|(page, _, _)| page)
     }
 
-    /// Blocking; one tile (at most 4 MiB, 10 s).
+    /// Blocking; one tile (at most 4 MiB, 10 s). A saved tile needs no network.
     pub fn tile(&self, t: TileReq) -> anyhow::Result<Vec<u8>> {
-        let (_, up) = self.current()?;
-        let url = up
-            .replace("{z}", &t.z.to_string())
-            .replace("{x}", &t.x.to_string())
-            .replace("{y}", &t.y.to_string());
-        (self.fetch)(&url)
+        if let Some(bytes) = self.regions.tile(t) {
+            return Ok(bytes);
+        }
+        self.inner.current(|| self.regions.tilejson_copy())?;
+        self.inner.network_tile(t)
     }
 }
 
