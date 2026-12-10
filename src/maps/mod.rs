@@ -8,6 +8,7 @@ use percent_encoding::percent_decode_str;
 
 const MAPLIBRE_JS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.js");
 const MAPLIBRE_CSS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.css");
+const STYLE_JSON: &[u8] = include_bytes!("../../data/maps/style.json");
 
 /// The Maps page policy: scripts and data only from `safnet:`, MapLibre's
 /// worker from a blob.
@@ -82,7 +83,7 @@ pub fn parse(uri: &str) -> Option<MapsReq> {
     if let Some(g) = path.strip_prefix("glyphs/") {
         return glyph_req(g);
     }
-    if let Some(name) = ["maplibre-gl.js", "maplibre-gl.css"]
+    if let Some(name) = ["maplibre-gl.js", "maplibre-gl.css", "style.json"]
         .into_iter()
         .find(|n| *n == path)
     {
@@ -104,6 +105,7 @@ pub fn asset(name: &str) -> Option<(&'static [u8], &'static str)> {
     match name {
         "maplibre-gl.js" => Some((MAPLIBRE_JS, "text/javascript")),
         "maplibre-gl.css" => Some((MAPLIBRE_CSS, "text/css")),
+        "style.json" => Some((STYLE_JSON, "application/json")),
         _ => None,
     }
 }
@@ -251,5 +253,157 @@ mod tests {
         assert_eq!(asset("maplibre-gl.js").unwrap().1, "text/javascript");
         assert_eq!(asset("maplibre-gl.css").unwrap().1, "text/css");
         assert!(asset("x.js").is_none());
+    }
+
+    fn style() -> serde_json::Value {
+        let (bytes, _) = asset("style.json").expect("style.json asset");
+        serde_json::from_slice(bytes).expect("style parses")
+    }
+
+    fn layer(id: &str) -> serde_json::Value {
+        style()["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap_or_else(|| panic!("no layer {id}"))
+            .clone()
+    }
+
+    #[test]
+    fn style_is_valid() {
+        let st = style();
+        assert_eq!(st["version"], 8);
+        let layers = st["layers"].as_array().unwrap();
+        let mut ids = std::collections::HashSet::new();
+        let known = [
+            "water",
+            "waterway",
+            "landcover",
+            "landuse",
+            "park",
+            "building",
+            "transportation",
+            "transportation_name",
+            "place",
+            "water_name",
+            "boundary",
+        ];
+        for l in layers {
+            assert!(ids.insert(l["id"].as_str().unwrap().to_string()), "dup id");
+            if let Some(src) = l.get("source") {
+                assert!(st["sources"].get(src.as_str().unwrap()).is_some());
+                assert!(known.contains(&l["source-layer"].as_str().unwrap()));
+            } else {
+                assert_eq!(l["type"], "background");
+            }
+        }
+        assert_eq!(st["sources"]["openmaptiles"]["type"], "vector");
+        assert_eq!(
+            st["sources"]["openmaptiles"]["url"],
+            "safnet://maps/tiles.json"
+        );
+        assert!(st.get("sprite").is_none());
+    }
+
+    /// A grey: channels within 2 of each other (the palette's paper tones
+    /// such as `#fafaf8` are off by 2).
+    fn grey(s: &str) -> bool {
+        let near = |c: [i32; 3]| c.iter().max().unwrap() - c.iter().min().unwrap() <= 2;
+        if let Some(h) = s.strip_prefix('#') {
+            let ch = |i: usize, w: usize| {
+                let v = i32::from_str_radix(h.get(i..i + w)?, 16).ok()?;
+                Some(if w == 1 { v * 17 } else { v })
+            };
+            return match h.len() {
+                3 => {
+                    matches!((ch(0, 1), ch(1, 1), ch(2, 1)), (Some(r), Some(g), Some(b)) if near([r, g, b]))
+                }
+                6 => {
+                    matches!((ch(0, 2), ch(2, 2), ch(4, 2)), (Some(r), Some(g), Some(b)) if near([r, g, b]))
+                }
+                _ => false,
+            };
+        }
+        let inner = s.split_once('(').map(|x| x.1).unwrap_or("");
+        let n: Vec<i32> = inner
+            .trim_end_matches(')')
+            .split(',')
+            .take(3)
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        n.len() == 3 && near([n[0], n[1], n[2]])
+    }
+
+    fn colours(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if t.starts_with('#') || t.starts_with("rgb") {
+                    out.push(t.to_string());
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| colours(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| colours(x, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn style_has_no_colour() {
+        let mut found = Vec::new();
+        colours(&style(), &mut found);
+        assert!(found.len() > 10);
+        for c in found {
+            assert!(grey(&c), "not a grey: {c}");
+        }
+    }
+
+    #[test]
+    fn style_uses_palette() {
+        let st = style();
+        assert_eq!(layer("background")["paint"]["background-color"], "#fafaf8");
+        assert_eq!(layer("water")["paint"]["fill-color"], "#e3e3e1");
+        assert_eq!(layer("park")["paint"]["fill-pattern"], "safnet-dots");
+        assert_eq!(layer("building")["paint"]["fill-color"], "#ececea");
+        assert_eq!(layer("building")["paint"]["fill-outline-color"], "#d6d6d4");
+        let main = layer("road-main");
+        assert_eq!(main["paint"]["line-color"], "#111111");
+        let f = main["filter"].to_string();
+        for c in ["motorway", "trunk", "primary"] {
+            assert!(f.contains(c));
+        }
+        assert!(!f.contains("secondary"));
+        let minor = layer("road-minor");
+        assert_eq!(minor["paint"]["line-color"], "#bdbdbb");
+        let f = minor["filter"].to_string();
+        for c in ["secondary", "tertiary", "minor", "service"] {
+            assert!(f.contains(c));
+        }
+        assert!(!f.contains("motorway"));
+        assert!(st["layers"].as_array().unwrap().len() > 15);
+    }
+
+    #[test]
+    fn style_fonts_are_bundled() {
+        let mut n = 0;
+        for l in style()["layers"].as_array().unwrap() {
+            if let Some(fonts) = l["layout"].get("text-font") {
+                for f in fonts.as_array().unwrap() {
+                    assert!(glyphs::STACKS.contains(&f.as_str().unwrap()));
+                }
+                n += 1;
+            }
+        }
+        assert!(n >= 4);
+    }
+
+    #[test]
+    fn style_is_served_and_parsed() {
+        assert_eq!(
+            parse("safnet://maps/style.json"),
+            Some(MapsReq::Asset("style.json"))
+        );
+        assert_eq!(asset("style.json").unwrap().1, "application/json");
     }
 }
