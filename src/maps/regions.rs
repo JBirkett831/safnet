@@ -25,6 +25,8 @@ pub const MAX_TILES: usize = 3_000;
 /// byte cap too.
 pub const EST_BYTES_PER_TILE: u64 = 16_000;
 pub const MAX_BYTES: u64 = 50_000_000;
+/// Give up after this many tiles in a row fail (offline, or the network went).
+const MAX_FAILS_IN_A_ROW: u32 = 10;
 pub const MAX_RATE_PER_S: u32 = 8;
 const MAX_LAT: f64 = 85.0511;
 
@@ -140,7 +142,7 @@ struct Job {
 pub struct Regions {
     root: PathBuf,
     net: Arc<dyn Net>,
-    jobs: Mutex<HashMap<String, Arc<Job>>>,
+    jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
     gap_ms: AtomicU64,
     counter: AtomicU64,
 }
@@ -190,7 +192,7 @@ impl Regions {
         Regions {
             root,
             net,
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
             gap_ms: AtomicU64::new(1000 / MAX_RATE_PER_S as u64),
             counter: AtomicU64::new(0),
         }
@@ -255,8 +257,12 @@ impl Regions {
             done: 0,
             bytes: 0,
         };
-        write_atomic(&dir.join("tilejson.json"), raw.as_bytes())?;
-        write_atomic(&dir.join("region.json"), region_json(&region).as_bytes())?;
+        let written = write_atomic(&dir.join("tilejson.json"), raw.as_bytes())
+            .and_then(|_| write_atomic(&dir.join("region.json"), region_json(&region).as_bytes()));
+        if let Err(e) = written {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e.into());
+        }
         let job = Arc::new(Job {
             cancel: AtomicBool::new(false),
             done: AtomicUsize::new(0),
@@ -265,8 +271,19 @@ impl Regions {
         });
         self.jobs().insert(id.clone(), job.clone());
         let net = self.net.clone();
+        let id_for_thread = id.clone();
         let gap = Duration::from_millis(self.gap_ms.load(Ordering::Relaxed));
-        std::thread::spawn(move || download(&dir, region, &job, &*net, gap));
+        let jobs = self.jobs.clone();
+        std::thread::spawn(move || {
+            download(&dir, region, &job, &*net, gap);
+            let mut jobs = jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs
+                .get(&id_for_thread)
+                .is_some_and(|j| Arc::ptr_eq(j, &job))
+            {
+                jobs.remove(&id_for_thread);
+            }
+        });
         Ok(id)
     }
 
@@ -308,6 +325,7 @@ impl Regions {
 
 fn download(dir: &Path, mut region: Region, job: &Job, net: &dyn Net, gap: Duration) {
     let mut last: Option<Instant> = None;
+    let mut fails = 0;
     for t in tiles_for(&region.bbox, MAX_ZOOM) {
         if job.cancel.load(Ordering::SeqCst) {
             return;
@@ -320,7 +338,14 @@ fn download(dir: &Path, mut region: Region, job: &Job, net: &dyn Net, gap: Durat
         }
         last = Some(Instant::now());
         // A tile that won't come is skipped; the region is still useful.
-        let Ok(bytes) = net.tile(t) else { continue };
+        let Ok(bytes) = net.tile(t) else {
+            fails += 1;
+            if fails >= MAX_FAILS_IN_A_ROW {
+                break;
+            }
+            continue;
+        };
+        fails = 0;
         let _w = job.writing.lock().unwrap_or_else(|e| e.into_inner());
         if job.cancel.load(Ordering::SeqCst) {
             return;
@@ -459,6 +484,8 @@ mod tests {
         online.regions().no_pause();
         let id = online.regions().start("x", city()).unwrap();
         wait_done(&online, &id);
+        // Only the region's own TileJSON copy is left.
+        std::fs::remove_file(tmp.path().join("maps/tilejson.json")).unwrap();
         let offline = Source::new(tmp.path().to_path_buf(), Box::new(|_| bail!("offline")));
         let t = tiles_for(&city(), 14).last().unwrap();
         assert!(offline.tile(t).unwrap().starts_with(b"https://"));
@@ -535,6 +562,37 @@ mod tests {
         let id = src.regions().start("x", city()).unwrap();
         let r = wait_done(&src, &id);
         assert_eq!(r.done, r.tiles - 1);
+    }
+
+    #[test]
+    fn download_gives_up_after_ten_failures_in_a_row() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let (_t, src) = source(Box::new(move |url| {
+            if url == TILEJSON_URL {
+                Ok(FIXTURE.as_bytes().to_vec())
+            } else {
+                c.fetch_add(1, Ordering::SeqCst);
+                bail!("offline")
+            }
+        }));
+        let id = src.regions().start("x", city()).unwrap();
+        for _ in 0..500 {
+            if src.regions().jobs().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(src.regions().jobs().is_empty(), "job entry left behind");
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        let r = src
+            .regions()
+            .list()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        assert_eq!(r.done, 0);
+        assert!(r.tiles > 10);
     }
 
     #[test]

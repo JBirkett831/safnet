@@ -6,6 +6,7 @@ use super::regions::{Net, Regions};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,8 +63,13 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    static N: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -269,6 +275,24 @@ mod tests {
         let src = Source::new(tmp.path().to_path_buf(), failing());
         let page = src.tilejson().unwrap();
         assert_eq!(page_tiles(&page), json!([PAGE_TEMPLATE]));
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_leave_half_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.json");
+        let body = vec![b'x'; 200_000];
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        write_atomic(&path, &body).unwrap();
+                        assert_eq!(std::fs::read(&path).unwrap().len(), body.len());
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

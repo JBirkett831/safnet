@@ -122,7 +122,7 @@ pub struct TileReq {
     pub y: u32,
 }
 
-const MAX_ZOOM: u8 = 14;
+use regions::MAX_ZOOM;
 
 fn number(s: &str) -> Option<u32> {
     if s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
