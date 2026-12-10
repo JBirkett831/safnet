@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk::{gdk, gio, glib};
 
@@ -79,10 +80,13 @@ pub fn register_pages(store: Rc<Store>) {
     if let Some(security) = context.security_manager() {
         security.register_uri_scheme_as_display_isolated("safnet");
     }
+    let tiles = Arc::new(maps::tiles::Source::online(
+        glib::user_data_dir().join("safnet"),
+    ));
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
         if let Some(page) = maps::parse(&uri) {
-            serve_maps(req, page);
+            serve_maps(req, page, &tiles);
         } else if let Some(search) = search_page::parse_uri(&uri) {
             serve_search(req, search, store.blocked());
         } else if uri.starts_with("safnet://thumb?") {
@@ -97,20 +101,65 @@ pub fn register_pages(store: Rc<Store>) {
     });
 }
 
-fn serve_maps(req: &URISchemeRequest, page: MapsReq) {
+/// Tiles and the TileJSON are fetched on a worker thread; a failure is an
+/// error reply (MapLibre leaves that tile blank).
+fn serve_maps(req: &URISchemeRequest, page: MapsReq, tiles: &Arc<maps::tiles::Source>) {
     match page {
         MapsReq::Asset(name) => match maps::asset(name) {
-            Some((bytes, content_type)) => finish_bytes(req, bytes.to_vec(), content_type),
+            Some((bytes, content_type)) => {
+                finish_glib_bytes(req, glib::Bytes::from_static(bytes), content_type)
+            }
             None => finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page"),
         },
+        MapsReq::Glyphs { stack, range } => match maps::glyphs::get(&stack, &range) {
+            Some(bytes) => finish_glib_bytes(
+                req,
+                glib::Bytes::from_static(bytes),
+                "application/x-protobuf",
+            ),
+            None => finish_error(req, gio::IOErrorEnum::NotFound, "No such glyphs"),
+        },
+        MapsReq::TileJson => {
+            let (req, tiles) = (req.clone(), tiles.clone());
+            glib::spawn_future_local(async move {
+                match gio::spawn_blocking(move || tiles.tilejson()).await {
+                    Ok(Ok(json)) => finish_bytes(&req, json.into_bytes(), "application/json"),
+                    other => map_failed(&req, other.map(|r| r.map(drop))),
+                }
+            });
+        }
+        MapsReq::Tile(tile) => {
+            let (req, tiles) = (req.clone(), tiles.clone());
+            glib::spawn_future_local(async move {
+                match gio::spawn_blocking(move || tiles.tile(tile)).await {
+                    Ok(Ok(bytes)) => finish_bytes(&req, bytes, "application/x-protobuf"),
+                    other => map_failed(&req, other.map(|r| r.map(drop))),
+                }
+            });
+        }
         MapsReq::Spike => finish_html(req, maps::SPIKE_HTML.replace("{CSP}", maps::CSP)),
         MapsReq::SpikeJs => finish_bytes(req, maps::SPIKE_JS.into(), "text/javascript"),
         MapsReq::SpikeGeojson => finish_bytes(req, maps::SPIKE_GEOJSON.into(), "application/json"),
     }
 }
 
+fn map_failed(
+    req: &URISchemeRequest,
+    result: Result<anyhow::Result<()>, Box<dyn std::any::Any + Send>>,
+) {
+    if let Ok(Err(e)) = result
+        && crate::app::debugging()
+    {
+        eprintln!("safnet: maps: {e:#}");
+    }
+    finish_error(req, gio::IOErrorEnum::Failed, "No map data");
+}
+
 fn finish_bytes(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
-    let bytes = glib::Bytes::from_owned(bytes);
+    finish_glib_bytes(req, glib::Bytes::from_owned(bytes), content_type);
+}
+
+fn finish_glib_bytes(req: &URISchemeRequest, bytes: glib::Bytes, content_type: &str) {
     let len = bytes.len() as i64;
     let stream = gio::MemoryInputStream::from_bytes(&bytes);
     req.finish(&stream, len, Some(content_type));
