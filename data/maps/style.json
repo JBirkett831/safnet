@@ -250,12 +250,23 @@
    "source": "openmaptiles",
    "source-layer": "boundary",
    "filter": [
-    "<=",
+    "all",
     [
-     "get",
-     "admin_level"
+     "<=",
+     [
+      "get",
+      "admin_level"
+     ],
+     2
     ],
-    2
+    [
+     "!=",
+     [
+      "get",
+      "maritime"
+     ],
+     1
+    ]
    ],
    "paint": {
     "line-color": "#bdbdbb",
