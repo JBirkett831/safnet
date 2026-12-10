@@ -28,6 +28,12 @@ pub const MAX_BYTES: u64 = 50_000_000;
 /// Give up after this many tiles in a row fail (offline, or the network went).
 const MAX_FAILS_IN_A_ROW: u32 = 10;
 pub const MAX_RATE_PER_S: u32 = 8;
+/// Longest region name kept.
+pub const MAX_NAME: usize = 80;
+/// Tiles between progress saves to region.json while downloading.
+const SAVE_EVERY: usize = 100;
+/// Only one region downloads at a time, whichever `Regions` started it.
+static DOWNLOAD: Mutex<()> = Mutex::new(());
 const MAX_LAT: f64 = 85.0511;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,7 +246,7 @@ impl Regions {
             bail!("empty area");
         }
         let raw = self.net.tilejson_raw().context("can't reach the map")?;
-        let name: String = name.trim().chars().take(80).collect();
+        let name: String = name.trim().chars().take(MAX_NAME).collect();
         let name = if name.is_empty() {
             "Saved region".to_string()
         } else {
@@ -329,6 +335,11 @@ impl Regions {
 }
 
 fn download(dir: &Path, mut region: Region, job: &Job, net: &dyn Net, gap: Duration) {
+    // A region started while another downloads waits here (listed as running).
+    let _turn = DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if job.cancel.load(Ordering::SeqCst) {
+        return;
+    }
     let mut last: Option<Instant> = None;
     let mut fails = 0;
     for t in tiles_for(&region.bbox, MAX_ZOOM) {
@@ -363,7 +374,12 @@ fn download(dir: &Path, mut region: Region, job: &Job, net: &dyn Net, gap: Durat
             continue;
         }
         job.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        job.done.fetch_add(1, Ordering::Relaxed);
+        let done = job.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done.is_multiple_of(SAVE_EVERY) {
+            region.done = done;
+            region.bytes = job.bytes.load(Ordering::Relaxed);
+            let _ = write_atomic(&dir.join("region.json"), region_json(&region).as_bytes());
+        }
     }
     let _w = job.writing.lock().unwrap_or_else(|e| e.into_inner());
     if job.cancel.load(Ordering::SeqCst) {
@@ -607,5 +623,93 @@ mod tests {
         let (_t2, off) = source(Box::new(|_| bail!("offline")));
         assert!(off.regions().start("x", city()).is_err());
         assert!(off.regions().list().is_empty());
+    }
+
+    #[test]
+    fn regions_download_one_at_a_time() {
+        let now = Arc::new(AtomicUsize::new(0));
+        let worst = Arc::new(AtomicUsize::new(0));
+        let (n, w) = (now.clone(), worst.clone());
+        let (_t, src) = source(Box::new(move |url| {
+            if url == TILEJSON_URL {
+                return Ok(FIXTURE.as_bytes().to_vec());
+            }
+            let c = n.fetch_add(1, Ordering::SeqCst) + 1;
+            w.fetch_max(c, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            n.fetch_sub(1, Ordering::SeqCst);
+            Ok(b"t".to_vec())
+        }));
+        let a = src.regions().start("a", city()).unwrap();
+        let b = src.regions().start("b", city()).unwrap();
+        assert!(src.regions().is_running(&b));
+        wait_done(&src, &a);
+        wait_done(&src, &b);
+        assert_eq!(worst.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn removed_waiting_region_never_downloads() {
+        let gate = Arc::new(Mutex::new(()));
+        let g = gate.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let (_t, src) = source(Box::new(move |url| {
+            if url == TILEJSON_URL {
+                return Ok(FIXTURE.as_bytes().to_vec());
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+            drop(g.lock().unwrap());
+            Ok(b"t".to_vec())
+        }));
+        let hold = gate.lock().unwrap();
+        let a = src.regions().start("a", city()).unwrap();
+        while calls.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let b = src.regions().start("b", city()).unwrap();
+        src.regions().remove(&b).unwrap();
+        drop(hold);
+        wait_done(&src, &a);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!src.regions().root.join(&b).exists());
+        assert!(!src.regions().is_running(&b));
+    }
+
+    #[test]
+    fn progress_is_saved_while_downloading() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Mutex::new(gate_rx);
+        let (_t, src) = source(Box::new(move |url| {
+            if url == TILEJSON_URL {
+                return Ok(FIXTURE.as_bytes().to_vec());
+            }
+            let _ = gate_rx.lock().unwrap().recv();
+            Ok(b"t".to_vec())
+        }));
+        let big = Bbox {
+            west: -0.2,
+            south: 51.3,
+            east: 0.2,
+            north: 51.6,
+        };
+        let id = src.regions().start("x", big).unwrap();
+        for _ in 0..SAVE_EVERY + 1 {
+            gate_tx.send(()).unwrap();
+        }
+        let path = src.regions().root.join(&id).join("region.json");
+        let mut saved = 0;
+        for _ in 0..500 {
+            saved = read_region(path.parent().unwrap()).map_or(0, |r| r.done);
+            if saved == SAVE_EVERY {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saved, SAVE_EVERY);
+        src.regions().remove(&id).unwrap();
+        for _ in 0..50 {
+            let _ = gate_tx.send(());
+        }
     }
 }
