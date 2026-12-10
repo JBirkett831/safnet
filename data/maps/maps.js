@@ -191,20 +191,31 @@
     const no = document.getElementById('confirm-no');
     const panel = document.getElementById('saved');
     const rows = document.getElementById('regions');
+    const failedSave = "Couldn't save this region.";
     let pending = null;
     let timer = null;
 
     function bounds() {
       const b = map.getBounds();
       const lat = (v) => Math.max(-85.06, Math.min(85.06, v));
-      return [Math.max(-180, b.getWest()), lat(b.getSouth()), Math.min(180, b.getEast()), lat(b.getNorth())]
+      // A world copy gives longitudes past +-180: shift the view by whole
+      // turns so its centre is within them, then clamp.
+      const shift = map.getCenter().wrap().lng - map.getCenter().lng;
+      const west = b.getWest() + shift;
+      const east = b.getEast() + shift;
+      return [Math.max(-180, west), lat(b.getSouth()), Math.min(180, east), lat(b.getNorth())]
         .map((v) => v.toFixed(5)).join(',');
+    }
+
+    function localDate() {
+      const d = new Date();
+      const two = (n) => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
     }
 
     function ask(text, canSave) {
       confirmText.textContent = text;
       yes.hidden = !canSave;
-      
       confirmBox.hidden = false;
       saveBtn.hidden = true;
     }
@@ -219,15 +230,20 @@
       fetch('safnet://maps/region/estimate?bbox=' + bbox)
         .then((r) => r.json())
         .then((e) => {
-          if (e.too_big || !e.text) {
+          if (e.too_big) {
             pending = null;
             ask('Zoom in to save a smaller area.', false);
+          } else if (!e.text) {
+            throw new Error('no estimate');
           } else {
             pending = bbox;
             ask(e.text, true);
           }
         })
-        .catch(() => ask('Zoom in to save a smaller area.', false));
+        .catch(() => {
+          pending = null;
+          ask(failedSave, false);
+        });
     });
     no.addEventListener('click', closeAsk);
     yes.addEventListener('click', () => {
@@ -236,11 +252,17 @@
       if (!bbox) return;
       const q = document.querySelector('input[name=q]');
       let name = q ? q.value.trim() : '';
-      if (!name) name = 'Saved ' + new Date().toISOString().slice(0, 10);
+      if (!name) name = 'Saved ' + localDate();
       const params = new URLSearchParams({ bbox: bbox, name: name });
       fetch('safnet://maps/region/save?' + params.toString())
-        .then(refresh)
-        .catch(() => {});
+        .then((r) => {
+          if (!r.ok) throw new Error('save refused');
+          return refresh();
+        })
+        .catch(() => {
+          ask(failedSave, false);
+          return refresh();
+        });
     });
 
     function render(list) {
@@ -267,8 +289,7 @@
         x.setAttribute('aria-label', 'Remove ' + g.name);
         x.addEventListener('click', () => {
           fetch('safnet://maps/region/remove?id=' + encodeURIComponent(g.id))
-            .then(refresh)
-            .catch(() => {});
+            .then(refresh, refresh);
         });
         li.append(nameBtn, x);
         rows.appendChild(li);
@@ -276,15 +297,20 @@
     }
 
     // Polled once a second only while a download is running.
+    let running = false;
     function refresh() {
       clearTimeout(timer);
       return fetch('safnet://maps/region/list')
         .then((r) => r.json())
         .then((d) => {
           render(d.regions || []);
-          if ((d.regions || []).some((g) => g.running)) timer = setTimeout(refresh, 1000);
+          running = (d.regions || []).some((g) => g.running);
+          if (running) timer = setTimeout(refresh, 1000);
         })
-        .catch(() => {});
+        .catch(() => {
+          // A failed poll while a download runs is tried again.
+          if (running) timer = setTimeout(refresh, 1000);
+        });
     }
     refresh();
   }
