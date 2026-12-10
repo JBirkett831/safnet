@@ -17,6 +17,7 @@ use webkit6::{
 
 use crate::blocked_page;
 use crate::blocking;
+use crate::maps::{self, MapsReq};
 use crate::newtab;
 use crate::search;
 use crate::search_page::{self, SearchReq};
@@ -80,7 +81,9 @@ pub fn register_pages(store: Rc<Store>) {
     }
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
-        if let Some(search) = search_page::parse_uri(&uri) {
+        if let Some(page) = maps::parse(&uri) {
+            serve_maps(req, page);
+        } else if let Some(search) = search_page::parse_uri(&uri) {
             serve_search(req, search, store.blocked());
         } else if uri.starts_with("safnet://thumb?") {
             serve_thumb(req, &uri, store.blocked());
@@ -92,6 +95,18 @@ pub fn register_pages(store: Rc<Store>) {
             finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page");
         }
     });
+}
+
+fn serve_maps(req: &URISchemeRequest, page: MapsReq) {
+    match page {
+        MapsReq::Asset(name) => match maps::asset(name) {
+            Some((bytes, content_type)) => finish_bytes(req, bytes.to_vec(), content_type),
+            None => finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page"),
+        },
+        MapsReq::Spike => finish_html(req, maps::SPIKE_HTML.replace("{CSP}", maps::CSP)),
+        MapsReq::SpikeJs => finish_bytes(req, maps::SPIKE_JS.into(), "text/javascript"),
+        MapsReq::SpikeGeojson => finish_bytes(req, maps::SPIKE_GEOJSON.into(), "application/json"),
+    }
 }
 
 fn finish_bytes(req: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {

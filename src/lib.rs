@@ -5,6 +5,7 @@ pub mod blocking;
 pub mod chrome;
 pub mod downloads;
 pub mod keys;
+pub mod maps;
 pub mod newtab;
 pub mod outline;
 pub mod panels;
