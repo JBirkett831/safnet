@@ -193,6 +193,8 @@ pub struct App {
     /// The place drops and what is known about their places.
     pub places: Rc<RefCell<Places>>,
     place_windows: RefCell<Vec<Rc<PlaceWindow>>>,
+    /// The connection to meniscus's motion socket.
+    link: RefCell<Option<Rc<crate::shape::Link>>>,
     /// Browser and place windows are numbered alike, in creation order.
     next_number: Cell<usize>,
     /// Launches waiting for startup (stored filter, interrupted cleanup).
@@ -253,6 +255,7 @@ impl App {
                 recent: RefCell::new(Vec::new()),
                 places,
                 place_windows: RefCell::new(Vec::new()),
+                link: RefCell::new(None),
                 next_number: Cell::new(0),
                 queued: RefCell::new(Some(Vec::new())),
                 cleaning: Cell::new(false),
@@ -269,7 +272,7 @@ impl App {
         // meniscus tells each window the drop's real outline (surface px are
         // the window's logical px, which the chrome lays out in).
         let me = Rc::downgrade(self);
-        crate::shape::connect(move |number, outline| {
+        let link = crate::shape::connect(move |number, outline| {
             let Some(app) = me.upgrade() else { return };
             if let Some(w) = app.windows.borrow().iter().find(|w| w.number == number) {
                 w.chrome.set_outline(outline);
@@ -278,6 +281,7 @@ impl App {
                 p.set_outline(outline);
             }
         });
+        *self.link.borrow_mut() = Some(link);
         let me = Rc::downgrade(self);
         self.downloads.on_change(move || {
             if let Some(app) = me.upgrade() {
@@ -487,6 +491,7 @@ impl App {
         sel: Selection,
     ) -> Option<usize> {
         let opener = self.browser_window(|w| w.holds_view(from_view))?;
+        let sel_xy = (sel.x, sel.y);
         let key = place_key(opener.private, &sel.place.id);
         self.places.borrow_mut().set_seed(opener.private, sel.place);
         let number = self.next_number.get();
@@ -510,8 +515,27 @@ impl App {
         self.next_number.set(number + 1);
         let p = PlaceWindow::new(self, number, key, opener.number);
         self.place_windows.borrow_mut().push(p.clone());
+        self.send_rise(&opener, from_view, &sel_xy);
         p.window.present();
         Some(opener.number)
+    }
+
+    /// Tells meniscus the next window grows out of the clicked spot.
+    fn send_rise(&self, opener: &BrowserWindow, view: &webkit6::WebView, css: &(f64, f64)) {
+        let Some(link) = self.link.borrow().clone() else {
+            return;
+        };
+        let Some(spot) = view.compute_point(&opener.window, &gtk::graphene::Point::new(0., 0.))
+        else {
+            return;
+        };
+        let (x, y) = crate::shape::rise_point(
+            *css,
+            view.zoom_level(),
+            (f64::from(spot.x()), f64::from(spot.y())),
+            opener.window.surface_transform(),
+        );
+        link.rise(opener.number, x, y);
     }
 
     /// A place drop closed.
