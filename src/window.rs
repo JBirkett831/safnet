@@ -312,6 +312,7 @@ impl BrowserWindow {
         let me = self.me.clone();
         self.window.connect_is_active_notify(move |win| {
             if let (true, Some(w)) = (win.is_active(), me.upgrade()) {
+                w.app.window_activated(w.number);
                 w.app.update_cookie_policy(&w);
             }
         });
@@ -464,8 +465,28 @@ impl BrowserWindow {
             .unwrap_or_default()
     }
 
+    /// Whether `web` is one of this window's tabs.
+    pub fn holds_view(&self, web: &WebView) -> bool {
+        self.view_of(web).is_some()
+    }
+
+    /// A tab showing a Maps page (the current one first) and its view.
+    pub fn maps_tab(&self) -> Option<(TabId, WebView)> {
+        let tabs = self.tabs.borrow();
+        let is_maps = |t: &&crate::tabs::Tab| {
+            crate::search_page::parse_uri(&t.url).is_some_and(|r| r.tab == crate::search::Tab::Maps)
+        };
+        let id = tabs
+            .current()
+            .filter(is_maps)
+            .or_else(|| tabs.list().iter().find(is_maps))?
+            .id;
+        let web = self.views.borrow().get(&id)?.web.clone();
+        Some((id, web))
+    }
+
     /// Opens a tab; `related` is the opener when a page asked for it (WebKit then loads it).
-    fn open_tab(&self, url: &str, after_current: bool, related: Option<&WebView>) -> WebView {
+    pub fn open_tab(&self, url: &str, after_current: bool, related: Option<&WebView>) -> WebView {
         let id = self.tabs.borrow_mut().open(url, after_current);
         self.cover_until_drawn(id);
         let web = self.add_view(id, related);

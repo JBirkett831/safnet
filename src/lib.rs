@@ -9,6 +9,7 @@ pub mod maps;
 pub mod newtab;
 pub mod outline;
 pub mod panels;
+pub mod place_window;
 pub mod privacy;
 pub mod search;
 pub mod search_page;

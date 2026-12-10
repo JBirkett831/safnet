@@ -8,11 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use webkit6::prelude::WebViewExt;
 use webkit6::{UserContentFilter, UserContentFilterStore, WebsiteData, WebsiteDataTypes};
 
 use crate::blocking::{self, Lists, Matcher};
 use crate::chrome::Chrome;
 use crate::downloads::Downloads;
+use crate::maps::places::OsmId;
+use crate::maps::{ActKind, MapView, PlaceKey, Selection, place_key};
+use crate::place_window::{Opened, PlaceWindow, Places, closes_places, pick_web_target};
 use crate::privacy::{ThirdParty, cookie_policy, to_forget};
 use crate::store::Store;
 use crate::web::{self, BLOCKS_ID, FILTER_ID, Sessions};
@@ -184,6 +188,12 @@ pub struct App {
     matcher: RefCell<Option<Rc<Matcher>>>,
     matcher_started: Cell<bool>,
     windows: RefCell<Vec<Rc<BrowserWindow>>>,
+    /// Browser window numbers, the most recently active first.
+    recent: RefCell<Vec<usize>>,
+    /// The place drops and what is known about their places.
+    pub places: Rc<RefCell<Places>>,
+    place_windows: RefCell<Vec<Rc<PlaceWindow>>>,
+    /// Browser and place windows are numbered alike, in creation order.
     next_number: Cell<usize>,
     /// Launches waiting for startup (stored filter, interrupted cleanup).
     queued: RefCell<Option<Vec<Launch>>>,
@@ -218,33 +228,39 @@ impl App {
         downloads.watch(&sessions.normal, false);
         downloads.watch(&sessions.private, true);
         let store = Rc::new(store);
-        web::register_pages(store.clone());
+        let places = Rc::new(RefCell::new(Places::default()));
         let blocked = RefCell::new(store.blocked());
-        Rc::new(App {
-            gtk: gtk_app.clone(),
-            sessions,
-            store,
-            on_disk,
-            downloads,
-            asked_default: Cell::new(false),
-            lists: data.join("lists"),
-            filters: UserContentFilterStore::new(&filters.to_string_lossy()),
-            filter: RefCell::new(None),
-            block_filter: RefCell::new(None),
-            blocked,
-            covered: RefCell::new(HashSet::new()),
-            compiling: Cell::new(false),
-            compile_again: Cell::new(false),
-            matcher: RefCell::new(None),
-            matcher_started: Cell::new(false),
-            windows: RefCell::new(Vec::new()),
-            next_number: Cell::new(0),
-            queued: RefCell::new(Some(Vec::new())),
-            cleaning: Cell::new(false),
-            fetching: Cell::new(false),
-            filter_wait: Cell::new(false),
-            filter_gave_up: Cell::new(false),
-            download_hold: RefCell::new(None),
+        Rc::new_cyclic(|me| {
+            web::register_pages(store.clone(), places.clone(), me.clone());
+            App {
+                gtk: gtk_app.clone(),
+                sessions,
+                store,
+                on_disk,
+                downloads,
+                asked_default: Cell::new(false),
+                lists: data.join("lists"),
+                filters: UserContentFilterStore::new(&filters.to_string_lossy()),
+                filter: RefCell::new(None),
+                block_filter: RefCell::new(None),
+                blocked,
+                covered: RefCell::new(HashSet::new()),
+                compiling: Cell::new(false),
+                compile_again: Cell::new(false),
+                matcher: RefCell::new(None),
+                matcher_started: Cell::new(false),
+                windows: RefCell::new(Vec::new()),
+                recent: RefCell::new(Vec::new()),
+                places,
+                place_windows: RefCell::new(Vec::new()),
+                next_number: Cell::new(0),
+                queued: RefCell::new(Some(Vec::new())),
+                cleaning: Cell::new(false),
+                fetching: Cell::new(false),
+                filter_wait: Cell::new(false),
+                filter_gave_up: Cell::new(false),
+                download_hold: RefCell::new(None),
+            }
         })
     }
 
@@ -255,9 +271,11 @@ impl App {
         let me = Rc::downgrade(self);
         crate::shape::connect(move |number, outline| {
             let Some(app) = me.upgrade() else { return };
-            let windows = app.windows.borrow();
-            if let Some(w) = windows.iter().find(|w| w.number == number) {
+            if let Some(w) = app.windows.borrow().iter().find(|w| w.number == number) {
                 w.chrome.set_outline(outline);
+            }
+            if let Some(p) = app.place_window(|p| p.number == number) {
+                p.set_outline(outline);
             }
         });
         let me = Rc::downgrade(self);
@@ -412,6 +430,13 @@ impl App {
             i.map(|i| windows.remove(i).private)
         };
         let Some(was_private) = closed else { return };
+        self.recent.borrow_mut().retain(|&n| n != number);
+        if closes_places(self.windows.borrow().len()) {
+            let places: Vec<_> = self.place_windows.borrow().clone();
+            for p in places {
+                p.window.close();
+            }
+        }
         let left = |private: bool| self.windows.borrow().iter().any(|w| w.private == private);
         if was_private {
             if !left(true) {
@@ -427,6 +452,137 @@ impl App {
             self.cleanup(move || {
                 hold.borrow_mut().take();
             });
+        }
+    }
+
+    /// A browser window became the active one.
+    pub fn window_activated(&self, number: usize) {
+        let mut recent = self.recent.borrow_mut();
+        recent.retain(|&n| n != number);
+        recent.insert(0, number);
+    }
+
+    fn place_window(&self, f: impl Fn(&PlaceWindow) -> bool) -> Option<Rc<PlaceWindow>> {
+        self.place_windows.borrow().iter().find(|p| f(p)).cloned()
+    }
+
+    fn browser_window(&self, f: impl Fn(&BrowserWindow) -> bool) -> Option<Rc<BrowserWindow>> {
+        self.windows.borrow().iter().find(|w| f(w)).cloned()
+    }
+
+    /// A place was selected on the Maps page in `from_view`: its drop comes
+    /// forward, or opens beside the browser window. The opener's number.
+    pub fn select_place(
+        self: &Rc<Self>,
+        from_view: &webkit6::WebView,
+        sel: Selection,
+    ) -> Option<usize> {
+        let opener = self.browser_window(|w| w.holds_view(from_view))?;
+        let key = place_key(opener.private, &sel.place.id);
+        self.places.borrow_mut().set_seed(sel.place);
+        let number = self.next_number.get();
+        let opened = self.places.borrow_mut().open_or_existing(key, number);
+        if debugging() {
+            eprintln!(
+                "safnet: select {} from w{}: {opened:?}",
+                key.1, opener.number
+            );
+        }
+        match opened {
+            Opened::Existing(n) => {
+                if let Some(p) = self.place_window(|p| p.number == n) {
+                    p.window.present();
+                }
+            }
+            Opened::New => {
+                self.next_number.set(number + 1);
+                let p = PlaceWindow::new(self, number, key, opener.number);
+                self.place_windows.borrow_mut().push(p.clone());
+                p.window.present();
+            }
+        }
+        Some(opener.number)
+    }
+
+    /// A place drop closed.
+    pub fn place_closed(&self, key: &PlaceKey) {
+        self.places.borrow_mut().close(key);
+        self.place_windows.borrow_mut().retain(|p| &p.key != key);
+    }
+
+    /// The browser window a place drop's actions go to: its opener while open,
+    /// else the most recent window of the same kind; None: open a new one.
+    pub fn web_target(&self, opener: usize, private: bool) -> Option<Rc<BrowserWindow>> {
+        let windows = self.windows.borrow();
+        let kind = |n: usize| {
+            windows
+                .iter()
+                .find(|w| w.number == n)
+                .map(|w| (n, w.private))
+        };
+        let mut recent: Vec<_> = self
+            .recent
+            .borrow()
+            .iter()
+            .filter_map(|&n| kind(n))
+            .collect();
+        // Then windows never active yet, newest first.
+        for w in windows.iter().rev() {
+            if !recent.iter().any(|&(n, _)| n == w.number) {
+                recent.push((w.number, w.private));
+            }
+        }
+        let n = pick_web_target(kind(opener), &recent, private)?;
+        windows.iter().find(|w| w.number == n).cloned()
+    }
+
+    /// A place drop's button: everything it uses comes from what Rust knows
+    /// about the place, never from the page.
+    pub fn place_act(self: &Rc<Self>, from_view: &webkit6::WebView, what: ActKind, id: OsmId) {
+        let Some(p) = self.place_window(|p| p.holds(from_view) && p.key.1 == id) else {
+            return;
+        };
+        let private = p.key.0;
+        let (seed, details) = {
+            let places = self.places.borrow();
+            (places.seed(&id), places.details(&id))
+        };
+        let Some(seed) = seed else { return };
+        match what {
+            ActKind::Web => {
+                let Some(site) = details.and_then(|d| d.website) else {
+                    return;
+                };
+                match self.web_target(p.opener, private) {
+                    Some(w) => {
+                        w.open_tab(&site, true, None);
+                        w.window.present();
+                    }
+                    None => self.open_window(private, &[site]),
+                }
+            }
+            ActKind::Copy => {
+                let address = details.and_then(|d| d.address).unwrap_or(seed.address);
+                if let (false, Some(display)) = (address.is_empty(), gtk::gdk::Display::default()) {
+                    display.clipboard().set_text(&address);
+                }
+            }
+            ActKind::Show => match self.web_target(p.opener, private) {
+                Some(w) => {
+                    if let Some((tab, view)) = w.maps_tab() {
+                        w.switch_tab(tab);
+                        let js = format!(
+                            "window.safnetMaps && safnetMaps.show({},{},'{}')",
+                            seed.lon, seed.lat, seed.id
+                        );
+                        view.evaluate_javascript(&js, None, None, gio::Cancellable::NONE, |_| {});
+                    } else {
+                        w.open_tab(&show_uri(&seed.name, seed.lon, seed.lat), true, None);
+                    }
+                    w.window.present();
+                }
+                None => self.open_window(private, &[show_uri(&seed.name, seed.lon, seed.lat)]),
+            },
         }
     }
 
@@ -822,6 +978,18 @@ impl App {
             context.iteration(true);
         }
     }
+}
+
+/// A Maps tab searching `name`, looking at it close up.
+fn show_uri(name: &str, lon: f64, lat: f64) -> String {
+    crate::search_page::uri_at(
+        name,
+        MapView {
+            lon,
+            lat,
+            zoom: 16.0,
+        },
+    )
 }
 
 /// The website data entries whose site isn't kept.

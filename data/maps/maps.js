@@ -99,10 +99,10 @@
     const marker = new maplibregl.Marker({ element: el }).setLngLat([p.lon, p.lat]).addTo(map);
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      select(p.id, true);
+      select(p.id, true, true);
     });
     const row = list && list.querySelector('button[data-id="' + CSS.escape(p.id) + '"]');
-    if (row) row.addEventListener('click', () => select(p.id, true));
+    if (row) row.addEventListener('click', () => select(p.id, true, true));
     byId.set(p.id, { place: p, marker: marker, el: el, row: row });
   }
 
@@ -117,8 +117,26 @@
     setTimeout(() => r.remove(), 900);
   }
 
+  // Tell SafNet, which opens (or brings forward) the place's own drop beside
+  // this one, from where the drop sits on screen.
+  function tell(it) {
+    const box = it.el.getBoundingClientRect();
+    const p = it.place;
+    const q = new URLSearchParams({
+      id: p.id,
+      name: p.name,
+      lat: String(p.lat),
+      lon: String(p.lon),
+      addr: p.address || '',
+      x: String(Math.round(box.left + box.width / 2)),
+      y: String(Math.round(box.top + box.height / 2)),
+    });
+    fetch('safnet://maps/select?' + q.toString()).catch(() => {});
+  }
+
   let selected = null;
-  function select(id, ease) {
+  // `send`: the person picked it here (not Show on map from its drop).
+  function select(id, ease, send) {
     const it = byId.get(id);
     if (!it) return;
     if (selected) {
@@ -132,13 +150,17 @@
       it.row.scrollIntoView({ block: 'nearest' });
     }
     const at = it.marker.getLngLat();
+    const arrive = () => {
+      ripple(at);
+      if (send) tell(it);
+    };
     if (ease && !map.getBounds().contains(at)) {
       // Stop first: stopping a move fires moveend, which must not count.
       map.stop();
-      map.once('moveend', () => ripple(at));
+      map.once('moveend', arrive);
       map.easeTo({ center: at });
     } else {
-      ripple(at);
+      arrive();
     }
   }
 
@@ -163,11 +185,19 @@
   window.safnetMaps = {
     show: function (lon, lat, id) {
       const at = [lon, lat];
-      map.stop();
-      map.once('moveend', () => {
-        if (byId.has(id)) select(id, false);
+      const done = () => {
+        if (byId.has(id)) select(id, false, false);
         else ripple(at);
-      });
+      };
+      map.stop();
+      // Already there: flyTo may not move, and then no moveend comes.
+      const here = map.project(at);
+      const mid = map.project(map.getCenter());
+      if (map.getZoom() >= 16 && Math.hypot(here.x - mid.x, here.y - mid.y) < 1) {
+        done();
+        return;
+      }
+      map.once('moveend', done);
       map.flyTo({ center: at, zoom: Math.max(16, map.getZoom()) });
     },
   };

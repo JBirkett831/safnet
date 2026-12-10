@@ -83,6 +83,12 @@ pub struct Layout {
     pub bead_scroll_max: f64,
 }
 
+/// Half the side of the biggest centred square inside `o`: its corner
+/// `(h, h)` lies on the outline, `2·(h/m)^n = 1` with `m = min(a, b)`.
+pub fn inscribed_square_half(o: &Outline) -> f64 {
+    o.a.min(o.b) * 2f64.powf(-1.0 / o.n)
+}
+
 /// How far down the bar and beads move at `tuck` (0 = home, 1 = away).
 pub fn tuck_drop(tuck: f64) -> f64 {
     tuck.clamp(0.0, 1.0) * (BAR_H + 3.0 * BEAD_R + MARGIN)
@@ -203,6 +209,23 @@ pub fn layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inscribed_square_half_fits() {
+        let o = |n| Outline {
+            a: 100.0,
+            b: 100.0,
+            n,
+        };
+        assert!((inscribed_square_half(&o(2.0)) - 70.71).abs() < 0.01);
+        assert!((inscribed_square_half(&o(4.0)) - 84.09).abs() < 0.01);
+        let wide = Outline {
+            a: 300.0,
+            b: 100.0,
+            n: 2.0,
+        };
+        assert!((inscribed_square_half(&wide) - 70.71).abs() < 0.01);
+    }
 
     /// True when the circle (or point, r = 0) lies inside the outline shrunk by
     /// MARGIN. Uses the superellipse equation directly.

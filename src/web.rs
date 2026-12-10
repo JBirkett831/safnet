@@ -1,9 +1,11 @@
 //! WebKit glue: network sessions, web views with their settings, filter and scripts.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk::{gdk, gio, glib};
 
@@ -16,10 +18,14 @@ use webkit6::{
     UserContentManager, UserScript, UserScriptInjectionTime, WebContext, WebView,
 };
 
+use crate::app::App;
 use crate::blocked_page;
 use crate::blocking;
+use crate::maps::details::{self, Details, Spacer};
+use crate::maps::places::OsmId;
 use crate::maps::{self, MapsReq};
 use crate::newtab;
+use crate::place_window::Places;
 use crate::search;
 use crate::search_page::{self, SearchReq};
 use crate::store::Store;
@@ -71,8 +77,9 @@ impl Sessions {
 /// Serves safnet://newtab (the new tab page, with `store`'s bookmarks),
 /// safnet://blocked, safnet://search and safnet://thumb to every view: all of
 /// them use the default web context, whichever session they're in. Searches
-/// and thumbnails are fetched off the main thread.
-pub fn register_pages(store: Rc<Store>) {
+/// and thumbnails are fetched off the main thread. Maps selections and place
+/// actions go to `app`; place pages come from `places`.
+pub fn register_pages(store: Rc<Store>, places: Rc<RefCell<Places>>, app: Weak<App>) {
     let Some(context) = WebContext::default() else {
         return;
     };
@@ -83,10 +90,15 @@ pub fn register_pages(store: Rc<Store>) {
     let tiles = Arc::new(maps::tiles::Source::online(
         glib::user_data_dir().join("safnet"),
     ));
+    let spacer = Arc::new(Spacer::default());
     context.register_uri_scheme("safnet", move |req| {
         let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
         if let Some(page) = maps::parse(&uri) {
-            serve_maps(req, page, &tiles, &store);
+            match page {
+                MapsReq::Select(_) | MapsReq::Act { .. } => serve_maps_action(req, page, &app),
+                MapsReq::Place(id) => serve_place(req, id, &places, &spacer),
+                page => serve_maps(req, page, &tiles, &store),
+            }
         } else if let Some(search) = search_page::parse_uri(&uri) {
             serve_search(req, search, &store);
         } else if uri.starts_with("safnet://thumb?") {
@@ -167,7 +179,98 @@ fn serve_maps(
         MapsReq::Spike => finish_html(req, maps::SPIKE_HTML.replace("{CSP}", maps::CSP)),
         MapsReq::SpikeJs => finish_bytes(req, maps::SPIKE_JS.into(), "text/javascript"),
         MapsReq::SpikeGeojson => finish_bytes(req, maps::SPIKE_GEOJSON.into(), "application/json"),
+        MapsReq::Select(_) | MapsReq::Act { .. } | MapsReq::Place(_) => {
+            finish_error(req, gio::IOErrorEnum::NotFound, "No such SafNet page")
+        }
     }
+}
+
+/// A Maps page's selection or a place page's button: checked, answered with
+/// 204 (a place page stays put), then done by the app on the main loop.
+fn serve_maps_action(req: &URISchemeRequest, page: MapsReq, app: &Weak<App>) {
+    let Some(view) = req.web_view() else {
+        finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
+        return;
+    };
+    let (endpoint, shows) = match page {
+        MapsReq::Select(_) => (maps::Endpoint::Select, view.uri().map(|u| u.to_string())),
+        // A link being followed: the view's address is already the link's,
+        // so ask what the view last committed.
+        _ => (maps::Endpoint::Act, committed_uri(&view)),
+    };
+    if !maps::endpoint_allowed(shows.as_deref(), endpoint) {
+        finish_error(req, gio::IOErrorEnum::PermissionDenied, "Not a Maps page");
+        return;
+    }
+    finish_no_content(req);
+    let app = app.clone();
+    glib::idle_add_local_once(move || {
+        let Some(app) = app.upgrade() else { return };
+        match page {
+            MapsReq::Select(sel) => {
+                app.select_place(&view, sel);
+            }
+            MapsReq::Act { what, id } => app.place_act(&view, what, id),
+            _ => {}
+        }
+    });
+}
+
+/// The address of the page `view` shows (its current history item).
+fn committed_uri(view: &WebView) -> Option<String> {
+    view.back_forward_list()?
+        .current_item()?
+        .uri()
+        .map(|u| u.to_string())
+}
+
+/// How long and how much a place lookup may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const LOOKUP_MAX: usize = 300 * 1024;
+
+/// A place page: the selected place, with its OpenStreetMap details once
+/// looked up (on a worker thread, a second apart); without them if that fails.
+fn serve_place(
+    req: &URISchemeRequest,
+    id: OsmId,
+    places: &Rc<RefCell<Places>>,
+    spacer: &Arc<Spacer>,
+) {
+    let (seed, cached) = {
+        let p = places.borrow();
+        (p.seed(&id), p.details(&id))
+    };
+    let Some(seed) = seed else {
+        finish_error(req, gio::IOErrorEnum::NotFound, "No such place");
+        return;
+    };
+    if let Some(d) = cached {
+        finish_html(req, maps::place_page::html(&seed, Some(&d)));
+        return;
+    }
+    let (req, places, spacer) = (req.clone(), places.clone(), spacer.clone());
+    glib::spawn_future_local(async move {
+        let got = gio::spawn_blocking(move || -> anyhow::Result<Details> {
+            spacer.wait();
+            let bytes = maps::net::get(&details::lookup_url(&id), LOOKUP_MAX, LOOKUP_TIMEOUT)?;
+            details::parse(&String::from_utf8_lossy(&bytes))
+        })
+        .await;
+        let found = match got {
+            Ok(Ok(d)) => {
+                places.borrow_mut().set_details(id, d.clone());
+                Some(d)
+            }
+            Ok(Err(e)) => {
+                if crate::app::debugging() {
+                    eprintln!("safnet: place details: {e:#}");
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        finish_html(&req, maps::place_page::html(&seed, found.as_ref()));
+    });
 }
 
 fn map_failed(
@@ -585,6 +688,44 @@ pub fn new_view(
     view
 }
 
+/// A place drop's view: in the opener's session, no scripts, and it goes
+/// nowhere but its own page and that page's buttons.
+pub fn place_view(sessions: &Sessions, private: bool) -> WebView {
+    let s = Settings::new();
+    s.set_enable_javascript(false);
+    s.set_enable_developer_extras(false);
+    let view = WebView::builder()
+        .settings(&s)
+        .network_session(sessions.get(private))
+        .build();
+    let paper = 250.0 / 255.0;
+    view.set_background_color(&gdk::RGBA::new(paper, paper, 248.0 / 255.0, 1.0));
+    view.connect_decide_policy(|_, decision, kind| {
+        let new_window = kind == PolicyDecisionType::NewWindowAction;
+        if !new_window && kind != PolicyDecisionType::NavigationAction {
+            return false;
+        }
+        let uri = decision
+            .downcast_ref::<NavigationPolicyDecision>()
+            .and_then(|d| d.navigation_action())
+            .and_then(|a| a.request())
+            .and_then(|r| r.uri())
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        if new_window || !place_navigation_allowed(&uri) {
+            decision.ignore();
+            return true;
+        }
+        false
+    });
+    view
+}
+
+/// Where a place drop's view may go: its own page and its buttons.
+pub fn place_navigation_allowed(uri: &str) -> bool {
+    uri.starts_with("safnet://place?") || uri.starts_with("safnet://maps/act?")
+}
+
 /// Schemes the web view handles itself; links to any other go to the system.
 const OWN_SCHEMES: [&str; 8] = [
     "http",
@@ -749,6 +890,22 @@ pub fn set_filter(view: &WebView, filter: Option<&UserContentFilter>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_navigation_allowed_only_to_place_pages() {
+        assert!(place_navigation_allowed("safnet://place?id=N1"));
+        assert!(place_navigation_allowed("safnet://maps/act?do=web&id=N1"));
+        for uri in [
+            "https://a.com",
+            "safnet://newtab",
+            "safnet://maps/select?id=N1",
+            "safnet://search?q=x&tab=maps",
+            "javascript:alert(1)",
+            "about:blank",
+        ] {
+            assert!(!place_navigation_allowed(uri), "{uri}");
+        }
+    }
 
     #[test]
     fn user_media_decision_allows_only_the_microphone_of_allowed_sites() {

@@ -4,11 +4,14 @@ use super::details::Details;
 use super::places::Place;
 use crate::newtab::escape;
 
+/// The view is the biggest square inside the drop: the column fills it and
+/// scrolls when the text is long, so nothing is cut off.
 pub const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
 const CSS: &str = "html,body{margin:0;height:100%}\
-body{background:#fafaf8;color:#111;font:14px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;text-align:center}\
-main{width:70%;max-width:320px;display:flex;flex-direction:column;align-items:center;gap:6px}\
+body{box-sizing:border-box;padding:6px;background:#fafaf8;color:#111;font:14px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;text-align:center}\
+main{width:100%;max-width:320px;max-height:100%;overflow-y:auto;display:flex;flex-direction:column;align-items:center;gap:6px}\
+main>*{flex-shrink:0}\
 h1{font-size:17px;font-weight:600;margin:0;overflow-wrap:anywhere}\
 .kind{font-size:12px;color:#777}\
 p{margin:0;overflow-wrap:anywhere}\
@@ -149,6 +152,12 @@ mod tests {
         assert!(h.contains("content=\"default-src 'none'; style-src 'unsafe-inline'\""));
         assert!(!h.contains("<script"));
         assert!(!html(&seed(), None).contains("Open website"));
+    }
+
+    #[test]
+    fn long_text_scrolls_instead_of_clipping() {
+        assert!(CSS.contains("main{width:100%;max-width:320px;max-height:100%;overflow-y:auto;"));
+        assert!(CSS.contains("main>*{flex-shrink:0}"));
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod tiles;
 
 use percent_encoding::percent_decode_str;
 
+use places::{OsmId, Place};
+
 const MAPLIBRE_JS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.js");
 const MAPLIBRE_CSS: &[u8] = include_bytes!("../../data/maps/maplibre-gl.css");
 const STYLE_JSON: &[u8] = include_bytes!("../../data/maps/style.json");
@@ -31,11 +33,56 @@ pub enum MapsReq {
     View(MapView),
     TileJson,
     Tile(TileReq),
-    Glyphs { stack: String, range: String },
+    Glyphs {
+        stack: String,
+        range: String,
+    },
     Spike,
     SpikeJs,
     SpikeGeojson,
+    /// The Maps page selected a place.
+    Select(Selection),
+    /// A place page's action button.
+    Act {
+        what: ActKind,
+        id: OsmId,
+    },
+    /// The place page `safnet://place?id=<id>`.
+    Place(OsmId),
 }
+
+/// A place the person picked on the Maps page; `x`, `y` are the CSS px of
+/// its drop in the page's viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection {
+    pub place: Place,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// What a place page's button asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActKind {
+    Web,
+    Copy,
+    Show,
+}
+
+/// One place drop per place and kind of window: a private window's place
+/// is never shared with a normal one.
+pub type PlaceKey = (bool, OsmId);
+
+pub fn place_key(private: bool, id: &OsmId) -> PlaceKey {
+    (private, *id)
+}
+
+/// The address of `id`'s place page.
+pub fn place_uri(id: &OsmId) -> String {
+    format!("safnet://place?id={id}")
+}
+
+/// Names and addresses longer than this are cut.
+const MAX_TEXT: usize = 200;
 
 /// Where a map looks: `lon,lat,zoom`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,9 +154,87 @@ fn glyph_req(path: &str) -> Option<MapsReq> {
     })
 }
 
-/// What a `safnet://maps/…` URI asks for; `None` for anything else.
+/// `k=v&…` with only the `known` keys, each at most once, form-decoded.
+fn query(q: &str, known: &[&str]) -> Option<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if !known.contains(&k) {
+            return None;
+        }
+        let v = percent_decode_str(&v.replace('+', " "))
+            .decode_utf8()
+            .ok()?
+            .into_owned();
+        if out.insert(k.to_string(), v).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Trimmed and cut to `MAX_TEXT` characters.
+fn capped(s: &str) -> String {
+    s.trim().chars().take(MAX_TEXT).collect()
+}
+
+fn select_req(q: &str) -> Option<Selection> {
+    let q = query(q, &["id", "name", "lat", "lon", "addr", "x", "y"])?;
+    let num = |k: &str| {
+        q.get(k)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let id = OsmId::parse(q.get("id")?)?;
+    let name = capped(q.get("name")?);
+    let (lat, lon) = (num("lat")?, num("lon")?);
+    if name.is_empty() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    let address = q.get("addr").map_or_else(String::new, |a| capped(a));
+    Some(Selection {
+        place: Place {
+            id,
+            name,
+            lat,
+            lon,
+            address,
+        },
+        x: num("x")?,
+        y: num("y")?,
+    })
+}
+
+fn act_req(q: &str) -> Option<MapsReq> {
+    let q = query(q, &["do", "id"])?;
+    let what = match q.get("do")?.as_str() {
+        "web" => ActKind::Web,
+        "copy" => ActKind::Copy,
+        "show" => ActKind::Show,
+        _ => return None,
+    };
+    Some(MapsReq::Act {
+        what,
+        id: OsmId::parse(q.get("id")?)?,
+    })
+}
+
+/// What a `safnet://maps/…` (or `safnet://place?…`) URI asks for; `None`
+/// for anything else.
 pub fn parse(uri: &str) -> Option<MapsReq> {
+    if let Some(q) = uri.strip_prefix("safnet://place?") {
+        let q = query(q, &["id"])?;
+        return OsmId::parse(q.get("id")?).map(MapsReq::Place);
+    }
     let path = uri.strip_prefix("safnet://maps/")?;
+    if let Some(q) = path.strip_prefix("select?") {
+        return select_req(q).map(MapsReq::Select);
+    }
+    if let Some(q) = path.strip_prefix("act?") {
+        return act_req(q);
+    }
     if path == "tiles.json" {
         return Some(MapsReq::TileJson);
     }
@@ -271,6 +396,88 @@ mod tests {
         for e in all {
             assert_eq!(endpoint_allowed(place, e), e == Act);
         }
+    }
+
+    fn select(q: &str) -> Option<Selection> {
+        match parse(&format!("safnet://maps/select?{q}")) {
+            Some(MapsReq::Select(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn select_parses_and_validates() {
+        let s =
+            select("id=N12&name=Caf%C3%A9+Nero&lat=51.5&lon=-2.6&addr=1+Road%2C+Town&x=10.5&y=20")
+                .unwrap();
+        assert_eq!(s.place.id, OsmId::parse("N12").unwrap());
+        assert_eq!(s.place.name, "Café Nero");
+        assert_eq!((s.place.lat, s.place.lon), (51.5, -2.6));
+        assert_eq!(s.place.address, "1 Road, Town");
+        assert_eq!((s.x, s.y), (10.5, 20.0));
+        // No address is fine.
+        assert_eq!(
+            select("id=W1&name=A&lat=1&lon=2&x=0&y=0")
+                .unwrap()
+                .place
+                .address,
+            ""
+        );
+        for bad in [
+            "id=X1&name=A&lat=1&lon=2&x=0&y=0",
+            "id=N&name=A&lat=1&lon=2&x=0&y=0",
+            "id=N1&lat=1&lon=2&x=0&y=0",
+            "id=N1&name=+&lat=1&lon=2&x=0&y=0",
+            "id=N1&name=A&lat=NaN&lon=2&x=0&y=0",
+            "id=N1&name=A&lat=1&lon=inf&x=0&y=0",
+            "id=N1&name=A&lat=91&lon=2&x=0&y=0",
+            "id=N1&name=A&lat=1&lon=2&x=NaN&y=0",
+            "id=N1&name=A&lat=1&lon=2&x=0&y=-inf",
+            "id=N1&name=A&lat=1&lon=2&x=0",
+            "id=N1&name=A&lat=1&lon=2&x=0&y=0&z=1",
+            "id=N1&id=N2&name=A&lat=1&lon=2&x=0&y=0",
+        ] {
+            assert_eq!(select(bad), None, "{bad}");
+        }
+        let long = "x".repeat(300);
+        let s = select(&format!(
+            "id=N1&name={long}&lat=1&lon=2&addr={long}&x=0&y=0"
+        ))
+        .unwrap();
+        assert_eq!(s.place.name.chars().count(), 200);
+        assert_eq!(s.place.address.chars().count(), 200);
+    }
+
+    #[test]
+    fn act_and_place_parse() {
+        let n1 = OsmId::parse("N1").unwrap();
+        assert_eq!(
+            parse("safnet://maps/act?do=web&id=N1"),
+            Some(MapsReq::Act {
+                what: ActKind::Web,
+                id: n1
+            })
+        );
+        assert_eq!(
+            parse("safnet://maps/act?do=show&id=R7"),
+            Some(MapsReq::Act {
+                what: ActKind::Show,
+                id: OsmId::parse("R7").unwrap()
+            })
+        );
+        assert_eq!(parse("safnet://maps/act?do=rm&id=N1"), None);
+        assert_eq!(parse("safnet://maps/act?do=copy"), None);
+        assert_eq!(parse(&place_uri(&n1)), Some(MapsReq::Place(n1)));
+        assert_eq!(place_uri(&n1), "safnet://place?id=N1");
+        assert_eq!(parse("safnet://place?id=Q1"), None);
+        assert_eq!(parse("safnet://place?id=N1&x=1"), None);
+    }
+
+    #[test]
+    fn place_key_separates_private() {
+        let n1 = OsmId::parse("N1").unwrap();
+        assert_ne!(place_key(true, &n1), place_key(false, &n1));
+        assert_eq!(place_key(true, &n1), place_key(true, &n1));
     }
 
     #[test]
