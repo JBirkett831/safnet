@@ -54,8 +54,10 @@ pub fn site_of_input(text: &str) -> Option<String> {
     };
     // The URL deny list refuses what a URL's host can't hold (controls, `%`, …).
     let host = idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL).ok()?;
+    // IDNA maps `。` (and kin) to `.`: drop every trailing dot, as `host_of` does one.
+    let host = host.trim_end_matches('.');
     let named = host.contains('.') && psl::domain(host.as_bytes()).is_some();
-    (host == "localhost" || host.parse::<IpAddr>().is_ok() || named).then(|| site_of(&host))
+    (host == "localhost" || host.parse::<IpAddr>().is_ok() || named).then(|| site_of(host))
 }
 
 #[cfg(test)]
@@ -108,6 +110,16 @@ mod tests {
     fn input_trailing_dot_suffixes_and_unicode() {
         let s = |t| site_of_input(t);
         assert_eq!(s("bad.com.").as_deref(), Some("bad.com"));
+        for t in [
+            "bad.com..",
+            "bad.com\u{3002}",
+            "bad.com\u{ff0e}",
+            "https://bad.com../x",
+        ] {
+            assert_eq!(s(t).as_deref(), Some("bad.com"), "{t}");
+        }
+        assert_eq!(s("."), None);
+        assert_eq!(s("localhost.."), Some("localhost".into()));
         // A public suffix is not a site.
         for no in ["co.uk", "github.io", "com", "uk."] {
             assert_eq!(s(no), None, "{no}");

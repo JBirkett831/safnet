@@ -165,6 +165,8 @@ mod tests {
     #[test]
     fn scripts_ship_with_their_handler_names() {
         assert!(include_str!("../data/signin.js").contains("safnetSignin"));
+        // Only a password the person typed in counts (no script-filled field).
+        assert!(include_str!("../data/signin.js").contains("typed.has(f)"));
         assert!(include_str!("../data/resources.js").contains("safnetResources"));
     }
 }

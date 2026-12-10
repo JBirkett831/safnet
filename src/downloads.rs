@@ -145,6 +145,8 @@ pub struct Downloads {
     next_id: Cell<u64>,
     /// Jobs saving to disk, listed or not.
     running: Cell<usize>,
+    /// Jobs waiting on the save picker (WebKit holds them until it answers).
+    asking: Cell<usize>,
     changed: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -169,9 +171,17 @@ impl Downloads {
         self.list.borrow().iter().map(|(_, d)| d.clone()).collect()
     }
 
-    /// How many downloads are still saving (including ones no longer listed).
+    /// How many downloads are still saving (including ones no longer listed) or
+    /// waiting on the save picker: the app stays up for them.
     pub fn running(&self) -> usize {
-        self.running.get()
+        self.running.get() + self.asking.get()
+    }
+
+    /// One more download waits on the picker until the returned mark is dropped.
+    fn asking(self: &Rc<Self>) -> Asking {
+        self.asking.set(self.asking.get() + 1);
+        self.notify();
+        Asking(Rc::downgrade(self))
     }
 
     /// Drops the listed downloads `which` picks (a running one goes on saving, unlisted).
@@ -304,6 +314,18 @@ impl Downloads {
     }
 }
 
+/// A download waiting on the save picker; dropped once it's answered.
+struct Asking(Weak<Downloads>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if let Some(me) = self.0.upgrade() {
+            me.asking.set(me.asking.get().saturating_sub(1));
+            me.notify();
+        }
+    }
+}
+
 /// Changes download `id` if it's still listed; `f` says whether anything shown changed.
 /// True when it notified.
 fn update(me: &Weak<Downloads>, id: u64, f: impl FnOnce(&mut Download) -> bool) -> bool {
@@ -329,14 +351,21 @@ fn ask_destination(me: Weak<Downloads>, job: &webkit6::Download, name: &str, pri
         .and_then(|v| v.root())
         .and_downcast::<gtk::Window>();
     let job = job.clone();
+    // The app stays up while the picker is open; WebKit holds the job meanwhile.
+    let asking = me.upgrade().map(|m| m.asking());
     let chosen = move |path: Option<PathBuf>| match (me.upgrade(), path) {
         (Some(me), Some(path)) => {
             // The picker already asked before replacing a file.
             job.set_allow_overwrite(true);
             job.set_destination(&path.to_string_lossy());
             me.add(&job, path, private);
+            // Only now: the app's hold passes straight from asking to saving.
+            drop(asking);
         }
-        _ => job.cancel(),
+        _ => {
+            drop(asking);
+            job.cancel();
+        }
     };
     // For offscreen checks, where no picker can be answered. Debug builds only:
     // a release build always asks.
@@ -356,13 +385,29 @@ fn ask_destination(me: Weak<Downloads>, job: &webkit6::Download, name: &str, pri
 fn launch(file: &gio::File) {
     let ctx = gdk::Display::default().map(|d| d.app_launch_context());
     if let Err(e) = gio::AppInfo::launch_default_for_uri(&file.uri(), ctx.as_ref()) {
-        eprintln!("safnet: opening {}: {e}", file.uri());
+        eprintln!("safnet: opening a download: {e}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_at_the_picker_holds_the_app() {
+        let d = Downloads::new();
+        let told = Rc::new(Cell::new(0));
+        let t = told.clone();
+        d.on_change(move || t.set(t.get() + 1));
+        let a = d.asking();
+        assert_eq!((d.running(), told.get()), (1, 1));
+        let b = d.asking();
+        assert_eq!(d.running(), 2);
+        drop(a);
+        drop(b);
+        // Picked or cancelled: no longer waiting, and the app heard.
+        assert_eq!((d.running(), told.get()), (0, 4));
+    }
 
     fn dl(fraction: f64, done: bool, stop: Option<Stop>) -> Download {
         Download {

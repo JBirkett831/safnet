@@ -1,8 +1,19 @@
 (function () {
   "use strict";
   // A sign-in is a password form the person submitted themselves: a trusted
-  // submit, right after their own input, with a password field they can see.
+  // submit, right after their own input, with a password field they can see
+  // and typed (or pasted) into themselves: a page's script filling it in sends
+  // no trusted input event.
   var lastInput = 0;
+  var typed = new WeakSet();
+  document.addEventListener(
+    "input",
+    function (event) {
+      var f = event.composedPath ? event.composedPath()[0] : event.target;
+      if (event.isTrusted && f && f.type === "password") typed.add(f);
+    },
+    true
+  );
   function input(event) {
     if (event.isTrusted) lastInput = Date.now();
   }
@@ -29,7 +40,7 @@
         if (!form || !form.querySelectorAll) return;
         var fields = form.querySelectorAll("input[type=password]");
         var filled = Array.prototype.some.call(fields, function (f) {
-          return f.value !== "" && visible(f);
+          return f.value !== "" && typed.has(f) && visible(f);
         });
         if (!filled) return;
         var w = window.webkit;

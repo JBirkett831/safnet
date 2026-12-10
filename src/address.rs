@@ -65,6 +65,25 @@ fn has_scheme(input: &str) -> bool {
             ))
 }
 
+/// An IPv6 address as typed (`::1`, `[::1]`, `[2001:db8::1]:8080`) and the
+/// rest of the input: its `http://` URL, with the brackets a URL needs.
+fn ipv6_url(authority: &str, rest: &str) -> Option<String> {
+    let (addr, port) = match authority.strip_prefix('[') {
+        Some(inner) => {
+            let (addr, after) = inner.split_once(']')?;
+            let port = match after.strip_prefix(':') {
+                Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => after,
+                None if after.is_empty() => "",
+                _ => return None,
+            };
+            (addr, port)
+        }
+        None => (authority, ""),
+    };
+    addr.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(format!("http://[{addr}]{port}{}", rest.replace(' ', "%20")))
+}
+
 pub fn resolve(input: &str, search: &Search) -> String {
     let input = input.trim();
     if has_scheme(input) {
@@ -72,6 +91,9 @@ pub fn resolve(input: &str, search: &Search) -> String {
     }
     let end = input.find(['/', '?', '#']).unwrap_or(input.len());
     let authority = &input[..end];
+    if let Some(url) = ipv6_url(authority, &input[end..]) {
+        return url;
+    }
     if !authority.is_empty() && !authority.contains(char::is_whitespace) {
         // Drop a trailing :port to judge the host itself.
         let host = match authority.rsplit_once(':') {
@@ -106,6 +128,24 @@ mod tests {
             "https://example.com/a%20b"
         );
         assert_eq!(resolve("example.com:8443", &s), "https://example.com:8443");
+    }
+
+    #[test]
+    fn ipv6_addresses_load_directly() {
+        let s = Search::DuckDuckGo;
+        assert_eq!(resolve("[::1]", &s), "http://[::1]");
+        assert_eq!(resolve("::1", &s), "http://[::1]");
+        assert_eq!(resolve("[::1]/a b", &s), "http://[::1]/a%20b");
+        assert_eq!(
+            resolve("[2001:db8::1]:8080", &s),
+            "http://[2001:db8::1]:8080"
+        );
+        assert_eq!(resolve("2001:db8::1/x?y", &s), "http://[2001:db8::1]/x?y");
+        assert_eq!(resolve("http://[::1]:80/", &s), "http://[::1]:80/");
+        // Not addresses: searched.
+        for q in ["[::1", "[::1]:", "[::1]:x", "[nope]", "::g", "[1.2.3.4]"] {
+            assert!(resolve(q, &s).starts_with("https://duckduckgo.com/"), "{q}");
+        }
     }
 
     #[test]

@@ -197,16 +197,18 @@ const FEATURES_OFF: [&str; 2] = ["LinkPrefetch", "SpeculationRulesPrefetch"];
 
 /// Whether a user-media request is granted: only the microphone, alone, for a
 /// site the person allowed. WebKit can't grant part of a request, so asking for
-/// the camera too is refused.
-pub fn user_media_decision(audio: bool, video: bool, site_allowed: bool) -> bool {
-    audio && !video && site_allowed
+/// the camera too is refused. Screen sharing (`display`, with or without its
+/// sound) is always refused.
+pub fn user_media_decision(audio: bool, video: bool, display: bool, site_allowed: bool) -> bool {
+    audio && !video && !display && site_allowed
 }
 
 /// Whether a refused request earns the dot's "asked for the microphone" hint:
 /// only when it wanted the microphone and the site isn't allowed (an allowed
-/// site refused for asking for the camera too can't be helped by Allow).
-pub fn mic_hint(audio: bool, site_allowed: bool) -> bool {
-    audio && !site_allowed
+/// site refused for asking for the camera too can't be helped by Allow, nor
+/// is a screen share).
+pub fn mic_hint(audio: bool, display: bool, site_allowed: bool) -> bool {
+    audio && !display && !site_allowed
 }
 
 fn settings() -> Settings {
@@ -426,6 +428,19 @@ const OWN_SCHEMES: [&str; 8] = [
     "javascript",
 ];
 
+/// File-share and remote-file schemes: handed to the system they would mount a
+/// share or connect out with the person's credentials, so they're refused.
+const REFUSED_SCHEMES: [&str; 16] = [
+    "smb", "cifs", "nfs", "afp", "sftp", "ssh", "fish", "ftp", "ftps", "dav", "davs", "webdav",
+    "webdavs", "network", "mtp", "afc",
+];
+
+/// Whether a link to `uri` is for a file share (refused, never opened).
+pub fn refused_outside(uri: &str) -> bool {
+    uri.split_once(':')
+        .is_some_and(|(s, _)| REFUSED_SCHEMES.contains(&s.to_ascii_lowercase().as_str()))
+}
+
 /// Whether a link to `uri` is for another app (mailto:, tel:, …).
 pub fn opens_outside(uri: &str) -> bool {
     let Some((scheme, _)) = uri.split_once(':') else {
@@ -528,10 +543,13 @@ fn decide_policy(
                 return false;
             }
             // Only a click or key press opens another app; a page can't on its own.
-            if action.is_user_gesture() {
+            // File shares never.
+            if action.is_user_gesture() && !refused_outside(&uri) {
                 let ctx = gdk::Display::default().map(|d| d.app_launch_context());
                 if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, ctx.as_ref()) {
-                    eprintln!("safnet: opening {uri}: {e}");
+                    // The scheme only: the address can hold anything.
+                    let scheme = uri.split_once(':').map_or("", |(s, _)| s);
+                    eprintln!("safnet: opening a {scheme}: link: {e}");
                 }
             }
             decision.ignore();
@@ -565,20 +583,34 @@ mod tests {
 
     #[test]
     fn user_media_decision_allows_only_the_microphone_of_allowed_sites() {
-        assert!(user_media_decision(true, false, true));
+        assert!(user_media_decision(true, false, false, true));
         // WebKit can't grant half a request: mic + camera is refused.
-        assert!(!user_media_decision(true, true, true));
-        assert!(!user_media_decision(false, true, true));
-        assert!(!user_media_decision(true, false, false));
+        assert!(!user_media_decision(true, true, false, true));
+        assert!(!user_media_decision(false, true, false, true));
+        assert!(!user_media_decision(true, false, false, false));
+    }
+
+    #[test]
+    fn screen_share_is_always_refused() {
+        // getDisplayMedia, with or without its sound, even on an allowed site.
+        for audio in [false, true] {
+            for video in [false, true] {
+                for allowed in [false, true] {
+                    assert!(!user_media_decision(audio, video, true, allowed));
+                    // Allow microphone wouldn't help: no hint.
+                    assert!(!mic_hint(audio, true, allowed));
+                }
+            }
+        }
     }
 
     #[test]
     fn only_a_refused_unallowed_microphone_is_hinted() {
         // Not allowed yet: the dot can offer Allow.
-        assert!(mic_hint(true, false));
+        assert!(mic_hint(true, false, false));
         // Allowed, refused for asking for the camera too: Allow wouldn't help.
-        assert!(!mic_hint(true, true));
-        assert!(!mic_hint(false, false));
+        assert!(!mic_hint(true, false, true));
+        assert!(!mic_hint(false, false, false));
     }
 
     #[test]
@@ -693,6 +725,25 @@ mod tests {
             "no-scheme-here",
         ] {
             assert!(!opens_outside(uri), "{uri}");
+        }
+        // File shares are outside but refused, never handed to the system.
+        for uri in [
+            "smb://nas/share",
+            "SFTP://me@host/",
+            "dav://a.org/x",
+            "davs://a.org/x",
+            "nfs://h/e",
+            "ftp://a.org/f",
+        ] {
+            assert!(opens_outside(uri) && refused_outside(uri), "{uri}");
+        }
+        for uri in [
+            "mailto:me@a.org",
+            "https://a.org/",
+            "smbx://a",
+            "zoommtg://z",
+        ] {
+            assert!(!refused_outside(uri), "{uri}");
         }
     }
 }

@@ -261,8 +261,8 @@ impl Chrome {
                     let tl = self.text_layout(&text, 12.0, None);
                     self.label_at(s, &tl, r.x, cy, &with_alpha(c, 0.7));
                 }
-                Badge::Count(_) | Badge::Quiet | Badge::Mic => {
-                    let ink = if kind == Badge::Mic {
+                Badge::Count(_) | Badge::Quiet | Badge::Mic(_) => {
+                    let ink = if matches!(kind, Badge::Mic(_)) {
                         rgba(STAR_ON)
                     } else {
                         rgba(GREEN)

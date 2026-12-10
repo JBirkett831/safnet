@@ -303,19 +303,30 @@ pub enum Badge {
     Count(usize),
     /// Grey dot: nothing blocked on this page (opens the same panel).
     Quiet,
-    /// The page was refused the microphone: a gold dot and "mic".
-    Mic,
+    /// The page was refused the microphone: a gold dot, "mic" and the number
+    /// blocked, if any.
+    Mic(usize),
 }
 
 /// The dot by the bar: on every page, since its panel also has Search
 /// engine… and Blocked sites….
 pub fn badge(blocked: usize, asked: bool) -> Badge {
     if asked {
-        Badge::Mic
+        Badge::Mic(blocked)
     } else if blocked > 0 {
         Badge::Count(blocked)
     } else {
         Badge::Quiet
+    }
+}
+
+/// The text after the dot.
+pub fn badge_label(b: Badge) -> String {
+    match b {
+        Badge::None | Badge::Quiet => String::new(),
+        Badge::Count(n) => n.to_string(),
+        Badge::Mic(0) => "mic".into(),
+        Badge::Mic(n) => format!("mic \u{b7} {n}"),
     }
 }
 
@@ -649,8 +660,13 @@ mod tests {
     fn badge_on_every_page() {
         assert_eq!(badge(12, false), Badge::Count(12));
         // A site was refused the microphone: the dot says so.
-        assert_eq!(badge(0, true), Badge::Mic);
-        assert_eq!(badge(3, true), Badge::Mic);
+        assert_eq!(badge(0, true), Badge::Mic(0));
+        // ... without hiding the number blocked.
+        assert_eq!(badge(3, true), Badge::Mic(3));
+        assert_eq!(badge_label(Badge::Mic(0)), "mic");
+        assert_eq!(badge_label(Badge::Mic(3)), "mic \u{b7} 3");
+        assert_eq!(badge_label(Badge::Count(12)), "12");
+        assert_eq!(badge_label(Badge::Quiet), "");
         // The dot's panel has Search engine… and Blocked sites…, so it shows
         // on every page (new tab, search, file), not only web pages.
         assert_eq!(badge(0, false), Badge::Quiet);

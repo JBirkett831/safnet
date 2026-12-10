@@ -684,12 +684,13 @@ impl BrowserWindow {
                 .upgrade()
                 .is_some_and(|w| !site.is_empty() && w.app.store.mic_allowed().contains(&site));
             let audio = media.is_for_audio_device();
-            if web::user_media_decision(audio, media.is_for_video_device(), allowed) {
+            let display = webkit6::functions::user_media_permission_is_for_display_device(media);
+            if web::user_media_decision(audio, media.is_for_video_device(), display, allowed) {
                 request.allow();
             } else {
                 request.deny();
                 // Private windows can't allow it, so they don't hint either.
-                if web::mic_hint(audio, allowed)
+                if web::mic_hint(audio, display, allowed)
                     && !site.is_empty()
                     && let Some(w) = me.upgrade()
                     && !w.private
