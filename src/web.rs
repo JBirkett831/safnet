@@ -420,14 +420,14 @@ fn finish_error(req: &URISchemeRequest, code: gio::IOErrorEnum, message: &str) {
 }
 
 /// The results page; the service is asked on a worker thread (no network
-/// work for Shopping or an empty query).
+/// work for an empty query).
 fn serve_search(req: &URISchemeRequest, search: SearchReq, store: &Store) {
     if search.tab == search::Tab::Maps {
         serve_map_search(req, search, store);
         return;
     }
     let blocked = store.blocked();
-    if search.tab.category().is_none() || search.q.trim().is_empty() {
+    if search.q.trim().is_empty() {
         finish_html(req, search_page::html(&search, None, &blocked));
         return;
     }

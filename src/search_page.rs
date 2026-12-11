@@ -11,11 +11,10 @@ use std::collections::HashSet;
 
 const CSS: &str = include_str!("../data/search.css");
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src safnet:";
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 4] = [
     (Tab::Pages, "Pages"),
     (Tab::Images, "Images"),
     (Tab::Videos, "Videos"),
-    (Tab::Shopping, "Shopping"),
     (Tab::Maps, "Maps"),
 ];
 const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
@@ -136,7 +135,7 @@ pub(crate) fn tabs(req: &SearchReq) -> String {
     tabs
 }
 
-/// `None` hits means Shopping or an empty query. The Maps tab is
+/// `None` hits means an empty query. The Maps tab is
 /// [`crate::maps::page::html`].
 pub fn html(
     req: &SearchReq,
@@ -147,7 +146,6 @@ pub fn html(
     let title = title(&req.q);
     let tabs = tabs(req);
     let body = match hits {
-        _ if req.tab == Tab::Shopping => "<p class=\"note\">Coming soon.</p>\n".to_string(),
         None => String::new(),
         Some(Err(_)) => format!(
             "<p class=\"note\">SafNet search isn't answering right now.</p>\n\
@@ -271,13 +269,7 @@ mod tests {
             "x#y?z",
             "",
         ] {
-            for tab in [
-                Tab::Pages,
-                Tab::Images,
-                Tab::Videos,
-                Tab::Shopping,
-                Tab::Maps,
-            ] {
+            for tab in [Tab::Pages, Tab::Images, Tab::Videos, Tab::Maps] {
                 for p in [1, 3] {
                     assert_eq!(parse_uri(&uri(q, tab, p)), Some(req(q, tab, p)), "{q}");
                 }
@@ -454,8 +446,15 @@ mod tests {
     }
 
     #[test]
-    fn coming_soon() {
-        assert!(html(&req("a", Tab::Shopping, 1), None, &HashSet::new()).contains("Coming soon."));
+    fn no_shopping_tab() {
+        let out = html(&req("a", Tab::Pages, 1), None, &HashSet::new());
+        assert!(!out.contains("Shopping"), "{out}");
+        assert!(!out.contains("Coming soon"));
+        // Old links to the Shopping tab open Pages.
+        assert_eq!(
+            parse_uri("safnet://search?q=a&tab=shopping").unwrap(),
+            req("a", Tab::Pages, 1)
+        );
     }
 
     #[test]

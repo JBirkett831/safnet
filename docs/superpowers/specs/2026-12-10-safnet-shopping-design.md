@@ -4,6 +4,12 @@ _2026-12-10. Follows the search design
 (`2026-12-08-safnet-search-design.md`, "Shopping"); this document replaces
 that section where they differ._
 
+> **Outcome (2026-12-10):** not built. The live probe priced 0 of 49 store
+> pages (engines return category/search/review pages; big stores refuse or
+> fill prices with scripts; eBay refused). The owner chose to remove the
+> Shopping tab. The partial work (fetcher, product reader, probe) is parked
+> on branch `shopping`.
+
 ## Why
 The owner wants the Shopping tab to answer two things: what's out there for
 this item, and where it's cheapest. They asked that it **show pictures of the

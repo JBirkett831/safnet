@@ -21,7 +21,6 @@ pub enum Tab {
     Pages,
     Images,
     Videos,
-    Shopping,
     Maps,
 }
 
@@ -31,7 +30,6 @@ impl Tab {
         match s {
             "images" => Tab::Images,
             "videos" => Tab::Videos,
-            "shopping" => Tab::Shopping,
             "maps" => Tab::Maps,
             _ => Tab::Pages,
         }
@@ -42,19 +40,17 @@ impl Tab {
             Tab::Pages => "pages",
             Tab::Images => "images",
             Tab::Videos => "videos",
-            Tab::Shopping => "shopping",
             Tab::Maps => "maps",
         }
     }
 
-    /// The SearXNG category, if this tab is backed by the service.
-    pub fn category(self) -> Option<&'static str> {
+    /// The SearXNG category behind this tab.
+    pub fn category(self) -> &'static str {
         match self {
-            Tab::Pages => Some("general"),
-            Tab::Images => Some("images"),
-            Tab::Videos => Some("videos"),
-            Tab::Maps => Some("map"),
-            Tab::Shopping => None,
+            Tab::Pages => "general",
+            Tab::Images => "images",
+            Tab::Videos => "videos",
+            Tab::Maps => "map",
         }
     }
 }
@@ -74,7 +70,7 @@ pub fn socket_path() -> PathBuf {
 
 pub fn request_line(q: &str, tab: Tab, page: u32) -> String {
     let q = utf8_percent_encode(q, QUERY);
-    let cat = tab.category().unwrap_or("general");
+    let cat = tab.category();
     format!("GET /search?q={q}&format=json&categories={cat}&pageno={page} HTTP/1.0")
 }
 
@@ -156,9 +152,6 @@ pub fn query_with_timeout(
 }
 
 fn query_json(socket: &Path, q: &str, tab: Tab, page: u32, t: Duration) -> Result<String> {
-    if tab.category().is_none() {
-        bail!("tab {} has no search backend", tab.param());
-    }
     let mut s = UnixStream::connect(socket).context("search service not running")?;
     s.set_read_timeout(Some(t))?;
     s.set_write_timeout(Some(t))?;
@@ -333,9 +326,9 @@ mod tests {
         assert_eq!(Tab::from_param("images"), Tab::Images);
         assert_eq!(Tab::from_param("nope"), Tab::Pages);
         assert_eq!(Tab::Maps.param(), "maps");
-        assert_eq!(Tab::Videos.category(), Some("videos"));
-        assert_eq!(Tab::Shopping.category(), None);
-        assert_eq!(Tab::Maps.category(), Some("map"));
+        assert_eq!(Tab::Videos.category(), "videos");
+        assert_eq!(Tab::from_param("shopping"), Tab::Pages);
+        assert_eq!(Tab::Maps.category(), "map");
     }
 
     #[test]
